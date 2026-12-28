@@ -1,0 +1,67 @@
+format: 1
+pack: 1
+game: FINAL FANTASY XIII-2
+serial: BLUS30776
+version: "01.06"            # with the last update
+program: PPU-0c4a0d2160a68a1bb6b4de9930ac98ceb53e9632
+toc: 0x11A9620
+by: StarOcean101
+thanks: The Cutting Room Floor (tcrf.net) for the debug mode's place
+
+# Our own pieces the game is given
+files:
+  - id: font
+    file: debug-font.bin
+    size: 131072
+    sha256: ef7d25f670d1bbfe2a8922eb7c4829d48941f4e5306050899185ba6bf082e223
+    align: 0x10000
+
+options:
+  # --- Whole-game modes: used at the next start of the game
+  - {id: devmenu, page: Developers, name: "Developers' boot menu", kind: start, state: untested, risk: may-stop,
+     about: "The menu the makers started the game with. Mostly in Japanese",
+     changes: [{at: 0x1AAA8, was: 38600001, now: 38600000}, {at: 0x1AB54, was: 41820638, now: 60000000},
+               {at: 0x1CFC4, was: 482F4295, now: 3C600000, high-half-of: font}, {at: 0x1CFE4, was: 48319CC1, now: 60000000}]}
+  - {id: fps60, page: Picture and speed, name: "60 fps in play", kind: start, state: untested, not-with: [speed2], risk: may-misbehave,
+     about: "Films stay at 30. Things that count frames may run too fast",
+     changes: [{at: 0x13D78, was: 7FBD07B4, now: C3E30004}]}
+  - {id: speed2, page: Picture and speed, name: "Double speed", kind: start, state: untested, not-with: [fps60, speed2_60],
+     changes: [{at: 0x19ECD8, was: 4082004C, now: 4800004C}]}
+  - {id: speed2_60, page: Picture and speed, name: "Double speed, with 60 fps", kind: start, state: untested, needs: [fps60], not-with: [speed2],
+     changes: [{at: 0x19ECD0, was: 38604E34, now: 3860271A}, {at: 0x19ECD8, was: 4082004C, now: 4800004C}]}
+  - {id: noshadow, page: Picture and speed, name: "No shadows", kind: start, state: untested,
+     about: "Which shadows go is not known yet",
+     changes: [{at: 0x996534, was: 88642EE9, now: 38600001}, {at: 0x996FD0, was: 88642EE9, now: 38600001}]}
+  - {id: hidehud, page: Picture and speed, name: "Hide the interface", kind: switch, state: untested, about: "For pictures", at: 0x13EB3B4, bit: 18}
+
+  # --- Fights: work at once
+  - {id: safe_you, page: Fights, name: "No damage: you", kind: switch, state: tested, at: 0x13EB3B0, bit: 24}
+  - {id: safe_party, page: Fights, name: "No damage: your party", kind: switch, state: untested, at: 0x13EB3B0, bit: 25}
+  - {id: safe_enemy, page: Fights, name: "No damage: enemies", kind: switch, state: untested, about: "Fights cannot be won while it is on", at: 0x13EB3B0, bit: 26}
+  - {id: first, page: Fights, name: "Always a first strike", kind: switch, state: untested, not-with: [ambush], at: 0x13EB3B0, bit: 29}
+  - {id: ambush, page: Fights, name: "Every fight an ambush", kind: switch, state: untested, about: "For a challenge", not-with: [first], at: 0x13EB3B8, bit: 18}
+  - {id: strong_you, page: Fights, name: "Your attacks: strongest", kind: switch, state: untested, at: 0x13EB3B0, bit: 30}
+  - {id: strong_enemy, page: Fights, name: "Enemy attacks: strongest", kind: switch, state: untested, at: 0x13EB3B4, bit: 22}
+  - {id: ai, page: Fights, name: "The AI plays for you", kind: switch, state: untested, at: 0x13EB3B4, bit: 27}
+  - {id: stagger, page: Fights, name: "One hit staggers", kind: switch, state: untested, at: 0x13EB3B4, bit: 28}
+  - {id: atb, page: Fights, name: "ATB always full", kind: switch, state: untested, about: "Also every ability and endless TP", at: 0x13EB3B8, bit: 11}
+  - {id: status, page: Fights, name: "Status effects always land", kind: switch, state: untested, about: "On you too", at: 0x13EB3B8, bit: 23}
+  - {id: synchro, page: Fights, name: "Synchro without end", kind: switch, state: untested, at: 0x13EB3BC, bit: 0}
+  - {id: hurt_you, page: Fights, name: "Damage multiplier: your side", kind: number, state: untested, unit: "%", normal: 100, choices: [50, 100, 200, 500, 1000], at: 0x13EB404}
+  - {id: hurt_enemy, page: Fights, name: "Damage multiplier: enemies", kind: number, state: untested, unit: "%", normal: 100, choices: [50, 100, 200, 500, 1000], at: 0x13EB408}
+
+  # --- Drops and monsters
+  - {id: drops, page: Drops and monsters, name: "Normal items: always dropped", kind: switch, state: untested, at: 0x13EB3BC, bit: 7}
+  - {id: rare, page: Drops and monsters, name: "Rare items: always dropped", kind: switch, state: untested, at: 0x13EB3BC, bit: 13}
+  - {id: crystal, page: Drops and monsters, name: "Always a monster crystal", kind: switch, state: untested, at: 0x13EB3B8, bit: 27}
+  - {id: monster, page: Drops and monsters, name: "Play as a monster", kind: switch, state: untested, risk: may-stop, about: "Switch it on outside of a fight", at: 0x13EB3B8, bit: 31}
+
+  # --- Fill: the makers' own functions, called once
+  - {id: gil, page: Fill, name: "999,999,999 gil", kind: button, state: untested, risk: changes-save, when: field, call: 0x38510C}
+  - {id: coins, page: Fill, name: "999,999,999 casino coins", kind: button, state: untested, risk: changes-save, when: field, call: 0x385134}
+  - {id: items, page: Fill, name: "99 of every item", kind: button, state: untested, risk: changes-save, when: field, call: 0x38503C}
+  - {id: cp, page: Fill, name: "999,999 CP", kind: button, state: untested, risk: changes-save, when: field, call: 0x38515C}
+  - {id: roles, page: Fill, name: "All roles", kind: button, state: untested, risk: changes-save, when: field, call: 0x385204}
+  - {id: levels, page: Fill, name: "Levels to 99", kind: button, state: untested, risk: changes-save, when: field, call: 0x3852B0}
+  - {id: skills, page: Fill, name: "All fragment skills", kind: button, state: untested, risk: changes-save, when: field, call: 0x385DFC}
+  - {id: fragments, page: Fill, name: "All fragments", kind: button, state: untested, risk: changes-story, when: field, about: "Fragments are also story progress. Use a spare save", call: 0x385BBC}

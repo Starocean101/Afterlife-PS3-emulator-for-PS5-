@@ -1,0 +1,764 @@
+diff --git a/platform/include/ps5platform/heap.h b/platform/include/ps5platform/heap.h
+index ca7e417..368beb9 100644
+--- a/platform/include/ps5platform/heap.h
++++ b/platform/include/ps5platform/heap.h
+@@ -11,7 +11,7 @@
+  *
+  * The title heap serves the title's own allocations from direct memory:
+  * dlmalloc 2.8.6 (src/dlmalloc, MIT) as locked mspaces, one for each
+- * allocating thread up to eight, whose segments are direct memory mapped CPU
++ * allocating thread up to thirty-two, whose segments are direct memory mapped CPU
+  * read-write inside one reserved range, so a pointer is the heap's exactly
+  * when it lies in that range; a block goes back to its own mspace from any
+  * thread. libc's private heap is
+@@ -62,12 +62,31 @@ struct ps5_heap_stats {
+    unsigned segments;
+    /* Allocations the heap could not serve and libc did. */
+    unsigned long long libc_fallbacks;
+-   /* The arenas made so far: one for each allocating thread, up to eight. */
++   /* The arenas made so far: one for each allocating thread, up to thirty-two. */
+    unsigned arenas;
++   /* What the arenas hold in blocks handed out; the rest of mapped_bytes is
++    * free inside their segments. */
++   size_t in_use_bytes;
+ };
+ 
++/* Gives back each arena's free top and its segments with nothing in them. A
++ * free does that only past 32 MiB at an arena's top and every few thousand
++ * frees: a title calls this now and then (every 10 s, say) so that what a
++ * burst took goes back to the pool it shares with its GPU and its guest. */
++#define PS5_HEAP_TRIM 1
++void ps5_heap_trim(void);
++
+ void ps5_heap_stats(struct ps5_heap_stats *stats);
+ 
++/* A title's own look at what it allocates (a profile of its heap by caller):
++ * the wraps call allocated with every block they hand out and freed with every
++ * block they take back, libc's fallbacks included; a realloc is the old block
++ * freed and the new one allocated. The functions must not allocate. NULLs end
++ * it. */
++typedef void (*ps5_heap_allocated_fn)(void *pointer, size_t bytes);
++typedef void (*ps5_heap_freed_fn)(void *pointer);
++void ps5_heap_trace(ps5_heap_allocated_fn allocated, ps5_heap_freed_fn freed);
++
+ /* The heap itself, for a title with an allocator of its own: NULL when direct
+  * memory refuses, with no fallback. realloc, free and usable_size take the
+  * heap's blocks only (ps5_heap_owns). */
+diff --git a/platform/include/ps5platform/kernel.h b/platform/include/ps5platform/kernel.h
+index 0be2841..2edc422 100644
+--- a/platform/include/ps5platform/kernel.h
++++ b/platform/include/ps5platform/kernel.h
+@@ -43,6 +43,10 @@ extern "C" {
+ /* Direct memory: physical allocations mapped at any number of addresses. */
+ int32_t sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t length,
+                                       size_t alignment, int memory_type, int64_t *physical_start);
++/* A payload has no direct memory budget of its own, so sceKernelAllocateDirectMemory is refused there; this takes the pages from the
++ * running application's pool instead. */
++int32_t sceKernelAllocateDirectMemoryForApp(int64_t search_start, int64_t search_end, size_t length,
++                                            size_t alignment, int memory_type, int64_t *physical_start);
+ int32_t sceKernelReleaseDirectMemory(int64_t start, size_t length);
+ int32_t sceKernelMapDirectMemory(void **address, size_t length, int protection, int flags,
+                                  int64_t direct_start, size_t alignment);
+diff --git a/platform/include/ps5platform/shm.h b/platform/include/ps5platform/shm.h
+index a441450..97c26a9 100644
+--- a/platform/include/ps5platform/shm.h
++++ b/platform/include/ps5platform/shm.h
+@@ -70,6 +70,11 @@ int ps5_vrange_release(void *base, size_t bytes);
+  * reserved again, with no access, and zero at their next commit. The part of a
+  * unit only partly inside is zeroed, and kept. */
+ int ps5_vrange_commit(void *address, size_t bytes, int protection);
++/* As ps5_vrange_commit, for whole units: the units it backs newly hold
++ * contents (bytes of it) before any thread can see them at their address, as
++ * an emulator that gives back cold memory needs to bring it back. Units
++ * already backed keep theirs. */
++int ps5_vrange_commit_copy(void *address, size_t bytes, int protection, const void *contents);
+ int ps5_vrange_decommit(void *address, size_t bytes);
+ 
+ struct ps5_shm_stats {
+diff --git a/platform/src/dlmalloc/mspace.c b/platform/src/dlmalloc/mspace.c
+index 5692d26..6d110f1 100644
+--- a/platform/src/dlmalloc/mspace.c
++++ b/platform/src/dlmalloc/mspace.c
+@@ -10,6 +10,8 @@
+ #include <errno.h>
+ #include <stddef.h>
+ 
++#include "names.h"
++
+ void *ps5p_heap_map(size_t bytes);
+ int ps5p_heap_unmap(void *address, size_t bytes);
+ 
+@@ -33,14 +35,38 @@ int ps5p_heap_unmap(void *address, size_t bytes);
+  * are 32: its compilers emit 32-byte-aligned AVX stores into plain new
+  * objects. */
+ #define MALLOC_ALIGNMENT ((size_t)32)
+-/* Each arena maps this much at a time: small enough that arenas a title
+- * barely uses hold little direct memory. */
+-#define DEFAULT_GRANULARITY ((size_t)16 << 20)
++/* Each arena maps this much at a time. Direct memory is committed whole when it
++ * is mapped, unlike libc's heap, whose pages are taken as they are touched: a
++ * payload that shares the application's pool (a Wine helper's Vulkan driver,
++ * eight arenas) held 88 MiB of 16 MiB segments where libc's heap had held about
++ * a tenth of it. 2 MiB keeps an idle arena's share small; src/heap.c's segment
++ * table is sized for the larger count of segments this makes. */
++#define DEFAULT_GRANULARITY ((size_t)2 << 20)
+ #define DEFAULT_MMAP_THRESHOLD ((size_t)32 << 20)
++/* An arena keeps this much free at its top before a free gives any back. At
++ * dlmalloc's 2 MiB a title that frees and allocates in bursts (a game area
++ * loading) unmapped and mapped the same direct memory over and over: 23 fps
++ * where it had 27. What stays free goes back at ps5_heap_trim. */
++#define DEFAULT_TRIM_THRESHOLD ((size_t)32 << 20)
+ #define MALLOC_FAILURE_ACTION errno = ENOMEM
+-#define NO_MALLINFO 1
++#define NO_MALLINFO 0
+ #define NO_MALLOC_STATS 1
+ /* Direct memory's unit, so every size dlmalloc maps and unmaps is one the
+  * kernel allocates as asked. */
+ #define malloc_getpagesize ((size_t)0x10000)
+ #include "malloc.c"
++
++/* For src/heap.c's report and trim: what an arena holds in blocks it has
++ * handed out; and its free top and its segments with nothing in them given
++ * back. */
++size_t
++ps5p_mspace_in_use(mspace space)
++{
++   return (size_t)mspace_mallinfo(space).uordblks;
++}
++
++int
++ps5p_mspace_trim(mspace space)
++{
++   return mspace_trim(space, 0);
++}
+diff --git a/platform/src/dlmalloc/names.h b/platform/src/dlmalloc/names.h
+new file mode 100644
+index 0000000..c6b2936
+--- /dev/null
++++ b/platform/src/dlmalloc/names.h
+@@ -0,0 +1,35 @@
++/*
++ * PS5 Platform - the title heap's dlmalloc under names of its own.
++ * Copyright (C) 2026 Mihawk
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * A title may link another dlmalloc (Boost.Container's alloc_lib.c exports
++ * the same mspace API, configured differently): with the plain names the
++ * linker took whichever archive came first, or refused both as duplicates.
++ */
++#ifndef PS5P_DLMALLOC_NAMES_H
++#define PS5P_DLMALLOC_NAMES_H
++
++#define create_mspace ps5p_dl_create_mspace
++#define create_mspace_with_base ps5p_dl_create_mspace_with_base
++#define destroy_mspace ps5p_dl_destroy_mspace
++#define mspace_bulk_free ps5p_dl_mspace_bulk_free
++#define mspace_calloc ps5p_dl_mspace_calloc
++#define mspace_footprint ps5p_dl_mspace_footprint
++#define mspace_footprint_limit ps5p_dl_mspace_footprint_limit
++#define mspace_free ps5p_dl_mspace_free
++#define mspace_independent_calloc ps5p_dl_mspace_independent_calloc
++#define mspace_independent_comalloc ps5p_dl_mspace_independent_comalloc
++#define mspace_mallinfo ps5p_dl_mspace_mallinfo
++#define mspace_malloc ps5p_dl_mspace_malloc
++#define mspace_mallopt ps5p_dl_mspace_mallopt
++#define mspace_max_footprint ps5p_dl_mspace_max_footprint
++#define mspace_memalign ps5p_dl_mspace_memalign
++#define mspace_realloc ps5p_dl_mspace_realloc
++#define mspace_realloc_in_place ps5p_dl_mspace_realloc_in_place
++#define mspace_set_footprint_limit ps5p_dl_mspace_set_footprint_limit
++#define mspace_track_large_chunks ps5p_dl_mspace_track_large_chunks
++#define mspace_trim ps5p_dl_mspace_trim
++#define mspace_usable_size ps5p_dl_mspace_usable_size
++
++#endif
+diff --git a/platform/src/exec.c b/platform/src/exec.c
+index 686e944..6c68bf1 100644
+--- a/platform/src/exec.c
++++ b/platform/src/exec.c
+@@ -103,8 +103,7 @@ ps5_exec_alloc(const struct ps5_exec_request *request, struct ps5_exec_region *r
+    if (exact && !ps5p_outside_gpu_window(request->address, bytes))
+       return PS5_EXEC_NO_PLACE;
+    int64_t start = -1;
+-   int32_t result = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes,
+-                                                  PS5P_DIRECT_UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &start);
++   int32_t result = ps5p_allocate_direct(bytes, &start);
+    if (result != 0)
+       return result;
+    void *base = NULL;
+diff --git a/platform/src/fdv.c b/platform/src/fdv.c
+index 6a00b23..6fcfc82 100644
+--- a/platform/src/fdv.c
++++ b/platform/src/fdv.c
+@@ -33,7 +33,7 @@
+ #include <sys/stat.h>
+ 
+ #define MAX_FDS 16384
+-#define MAX_GROUPS 8192
++#define MAX_GROUPS MAX_FDS /* a tracked file is a group: fewer would leave files past it unparkable */
+ #define MAX_MEMBERS 6
+ #define PATH_LIMIT 1024
+ #define BATCH_LIMIT 64
+diff --git a/platform/src/heap.c b/platform/src/heap.c
+index 3a95d30..8163d2c 100644
+--- a/platform/src/heap.c
++++ b/platform/src/heap.c
+@@ -34,6 +34,7 @@
+ #include <time.h>
+ 
+ /* src/dlmalloc/mspace.c */
++#include "dlmalloc/names.h"
+ typedef void *mspace;
+ mspace create_mspace(size_t capacity, int locked);
+ void *mspace_malloc(mspace space, size_t bytes);
+@@ -42,9 +43,20 @@ void *mspace_realloc(mspace space, void *pointer, size_t bytes);
+ void *mspace_memalign(mspace space, size_t alignment, size_t bytes);
+ size_t mspace_usable_size(const void *pointer);
+ void mspace_free(mspace space, void *pointer);
+-
+-
+-#define HEAP_MAX_SEGMENTS 1024
++size_t ps5p_mspace_in_use(mspace space);
++int ps5p_mspace_trim(mspace space);
++
++
++/* Enough segments of the arenas' 2 MiB granularity (src/dlmalloc/mspace.c) to
++ * fill the whole range: 16 GiB / 2 MiB. */
++#define HEAP_MAX_SEGMENTS 8192
++/* Left unmapped between two mappings, so that dlmalloc never joins them into
++ * one segment. It gives a segment back only whole, and one that grew by
++ * joining is held by any block left anywhere in it: after a title had compiled
++ * its shaders its heap stayed at 3.4 GiB mapped with 0.7 GiB in use, and the
++ * game beside it ran out of direct memory. Apart, the segments nothing is left
++ * in go back wherever they lie (2.2 GiB mapped in the same run). */
++#define HEAP_GAP HEAP_UNIT
+ #define HEAP_UNIT PS5P_DIRECT_UNIT
+ #define HEAP_PROTECTION (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE)
+ 
+@@ -63,7 +75,7 @@ static unsigned long long libc_fallbacks;
+ static uintptr_t range_base;
+ static size_t range_bytes;
+ 
+-#define HEAP_ARENAS 8
++#define HEAP_ARENAS 32
+ 
+ /* 0 none, 1 in progress, 2 ready, 3 refused. */
+ static int range_state;
+@@ -99,16 +111,15 @@ heap_map_locked(size_t bytes)
+    unsigned slot = 0;
+    size_t offset = 0;
+    for (; slot < segment_count; slot++) {
+-      if (segments[slot].offset - offset >= bytes)
++      if (segments[slot].offset - offset >= bytes + HEAP_GAP)
+          break;
+-      offset = segments[slot].offset + segments[slot].bytes;
++      offset = segments[slot].offset + segments[slot].bytes + HEAP_GAP;
+    }
+    if (offset > range_bytes || range_bytes - offset < bytes)
+       return (void *)-1;
+ 
+    int64_t start = -1;
+-   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, HEAP_UNIT,
+-                                     PS5_KERNEL_DIRECT_TYPE_CPU, &start) != 0)
++   if (ps5p_allocate_direct(bytes, &start) != 0)
+       return (void *)-1;
+    void *const at = (void *)(range_base + offset);
+    void *mapped = at;
+@@ -273,6 +284,18 @@ ps5_heap_stats(struct ps5_heap_stats *stats)
+    for (unsigned i = 0; i < HEAP_ARENAS; i++)
+       stats->arenas += __atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2;
+    stats->libc_fallbacks = __atomic_load_n(&libc_fallbacks, __ATOMIC_RELAXED);
++   stats->in_use_bytes = 0;
++   for (unsigned i = 0; i < HEAP_ARENAS; i++)
++      if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2)
++         stats->in_use_bytes += ps5p_mspace_in_use(arenas[i]);
++}
++
++void
++ps5_heap_trim(void)
++{
++   for (unsigned i = 0; i < HEAP_ARENAS; i++)
++      if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2)
++         ps5p_mspace_trim(arenas[i]);
+ }
+ 
+ void
+diff --git a/platform/src/heap_wrap.c b/platform/src/heap_wrap.c
+index c767db6..55af769 100644
+--- a/platform/src/heap_wrap.c
++++ b/platform/src/heap_wrap.c
+@@ -11,6 +11,7 @@
+ 
+ #include <errno.h>
+ #include <limits.h>
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/types.h>
+@@ -26,14 +27,42 @@ void __real_free(void *pointer);
+ int __real_posix_memalign(void **out, size_t alignment, size_t bytes);
+ __attribute__((weak)) size_t __real_malloc_usable_size(const void *pointer);
+ 
++/* ps5_heap_trace's functions: every block the wraps hand out and take back. */
++static _Atomic(ps5_heap_allocated_fn) trace_allocated;
++static _Atomic(ps5_heap_freed_fn) trace_freed;
++
++void
++ps5_heap_trace(ps5_heap_allocated_fn allocated, ps5_heap_freed_fn freed)
++{
++   atomic_store(&trace_freed, freed);
++   atomic_store(&trace_allocated, allocated);
++}
++
++static inline void *
++allocated(void *pointer, size_t bytes)
++{
++   const ps5_heap_allocated_fn trace = atomic_load_explicit(&trace_allocated, memory_order_relaxed);
++   if (trace && pointer)
++      trace(pointer, bytes);
++   return pointer;
++}
++
++static inline void
++freed(void *pointer)
++{
++   const ps5_heap_freed_fn trace = atomic_load_explicit(&trace_freed, memory_order_relaxed);
++   if (trace && pointer)
++      trace(pointer);
++}
++
+ void *
+ __wrap_malloc(size_t bytes)
+ {
+    void *const pointer = ps5_heap_malloc(bytes);
+    if (pointer)
+-      return pointer;
++      return allocated(pointer, bytes);
+    ps5p_heap_count_fallback();
+-   return __real_malloc(bytes);
++   return allocated(__real_malloc(bytes), bytes);
+ }
+ 
+ void *
+@@ -41,9 +70,9 @@ __wrap_calloc(size_t count, size_t bytes)
+ {
+    void *const pointer = ps5_heap_calloc(count, bytes);
+    if (pointer)
+-      return pointer;
++      return allocated(pointer, count * bytes);
+    ps5p_heap_count_fallback();
+-   return __real_calloc(count, bytes);
++   return allocated(__real_calloc(count, bytes), count * bytes);
+ }
+ 
+ void
+@@ -51,6 +80,7 @@ __wrap_free(void *pointer)
+ {
+    if (!pointer)
+       return;
++   freed(pointer);
+    if (ps5_heap_owns(pointer))
+       ps5_heap_free(pointer);
+    else
+@@ -67,11 +97,25 @@ __wrap_malloc_usable_size(const void *pointer)
+    return __real_malloc_usable_size ? __real_malloc_usable_size(pointer) : 0;
+ }
+ 
++static void *heap_realloc(void *pointer, size_t bytes);
++
+ void *
+ __wrap_realloc(void *pointer, size_t bytes)
+ {
+    if (!pointer)
+       return __wrap_malloc(bytes);
++   /* Traced as the old block freed and the new one allocated, in place or not; a failure keeps the old. */
++   void *const moved = heap_realloc(pointer, bytes);
++   if (moved) {
++      freed(pointer);
++      allocated(moved, bytes);
++   }
++   return moved;
++}
++
++static void *
++heap_realloc(void *pointer, size_t bytes)
++{
+    /* FreeBSD's realloc gives a zero-size request a minimum-size object. */
+    if (bytes == 0)
+       bytes = 1;
+@@ -128,11 +172,14 @@ __wrap_posix_memalign(void **out, size_t alignment, size_t bytes)
+       return EINVAL;
+    void *const pointer = ps5_heap_memalign(alignment, bytes);
+    if (pointer) {
+-      *out = pointer;
++      *out = allocated(pointer, bytes);
+       return 0;
+    }
+    ps5p_heap_count_fallback();
+-   return __real_posix_memalign(out, alignment, bytes);
++   const int result = __real_posix_memalign(out, alignment, bytes);
++   if (result == 0)
++      allocated(*out, bytes);
++   return result;
+ }
+ 
+ void *
+diff --git a/platform/src/placement.c b/platform/src/placement.c
+index 3c94ec3..32375b7 100644
+--- a/platform/src/placement.c
++++ b/platform/src/placement.c
+@@ -19,6 +19,24 @@
+ /* Nothing is placed in the first 16 MiB of the address space. */
+ #define PS5P_LOWEST ((uintptr_t)0x1000000ull)
+ 
++/* Weak: a consumer linked against a libkernel without it keeps the plain call alone. */
++int32_t sceKernelAllocateDirectMemoryForApp(int64_t search_start, int64_t search_end, size_t length,
++                                            size_t alignment, int memory_type, int64_t *physical_start)
++   __attribute__((weak));
++
++int
++ps5p_allocate_direct(size_t bytes, int64_t *start)
++{
++   const int32_t result = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, PS5P_DIRECT_UNIT,
++                                                        PS5_KERNEL_DIRECT_TYPE_CPU, start);
++   if (result == 0 || !sceKernelAllocateDirectMemoryForApp)
++      return result;
++   if (sceKernelAllocateDirectMemoryForApp(0, sceKernelGetDirectMemorySize(), bytes, PS5P_DIRECT_UNIT,
++                                           PS5_KERNEL_DIRECT_TYPE_CPU, start) == 0)
++      return 0;
++   return result;
++}
++
+ static uintptr_t
+ candidate(uintptr_t hint, unsigned attempt)
+ {
+diff --git a/platform/src/placement.h b/platform/src/placement.h
+index d112bcc..5eb4d19 100644
+--- a/platform/src/placement.h
++++ b/platform/src/placement.h
+@@ -48,6 +48,11 @@ int ps5p_map_placed(int64_t direct_start, size_t bytes, uintptr_t hint, int prot
+  * the GPU window. */
+ int ps5p_reserve_placed(size_t bytes, uintptr_t hint, size_t alignment, int no_place, void **address);
+ 
++/* Direct memory of bytes for a CPU mapping, in this layer's unit. A title takes it with sceKernelAllocateDirectMemory; a payload (no budget of its
++ * own) is refused by that call and takes it from the running application's pool with sceKernelAllocateDirectMemoryForApp, which is tried when the
++ * plain call fails. Returns 0 and the physical start, or the plain call's result. */
++int ps5p_allocate_direct(size_t bytes, int64_t *start);
++
+ /* Whether every byte of [base, +bytes) is within PS5P_NEAR_REACH of the anchor,
+  * outside the GPU window and above the lowest 16 MiB. */
+ bool ps5p_near_enough(uintptr_t base, size_t bytes, uintptr_t anchor);
+diff --git a/platform/src/shm.c b/platform/src/shm.c
+index 17f42d9..304602d 100644
+--- a/platform/src/shm.c
++++ b/platform/src/shm.c
+@@ -32,9 +32,7 @@ ps5_shm_create(size_t bytes, struct ps5_shm *shm)
+       return PS5_SHM_BAD_REQUEST;
+    const size_t rounded = ps5p_round_up(bytes, PS5P_DIRECT_UNIT);
+    int64_t start = -1;
+-   const int32_t result = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), rounded,
+-                                                        PS5P_DIRECT_UNIT, PS5_KERNEL_DIRECT_TYPE_CPU,
+-                                                        &start);
++   const int32_t result = ps5p_allocate_direct(rounded, &start);
+    if (result != 0)
+       return result;
+    /* Direct memory comes back with what it held before (docs/PROBE.md); a new
+@@ -278,8 +276,9 @@ unit_release(struct unit *unit, bool keep_reserved)
+    return result;
+ }
+ 
+-int
+-ps5_vrange_commit(void *address, size_t bytes, int protection)
++/* contents: what the range's new units hold (from begin), or NULL for zeros. */
++static int
++vrange_commit(void *address, size_t bytes, int protection, const void *contents)
+ {
+    if (!address || bytes == 0)
+       return PS5_SHM_BAD_REQUEST;
+@@ -305,13 +304,25 @@ ps5_vrange_commit(void *address, size_t bytes, int protection)
+          break;
+       }
+       int64_t start = -1;
+-      result = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), PS5P_DIRECT_UNIT,
+-                                             PS5P_DIRECT_UNIT, PS5_KERNEL_DIRECT_TYPE_CPU, &start);
++      result = ps5p_allocate_direct(PS5P_DIRECT_UNIT, &start);
+       if (result != 0)
+          break;
++      /* Direct memory comes back with what it held before (docs/PROBE.md): it is filled through a
++       * view of its own first, so no thread sees the unit at its address before it holds zeros or
++       * the contents (a thread touching it until then faults, as on the reservation). */
++      void *fill = NULL;
++      result = ps5p_map_placed(start, PS5P_DIRECT_UNIT, 0, at_map, PS5_SHM_NO_PLACE, &fill);
++      if (result == 0) {
++         if (contents)
++            memcpy(fill, (const char *)contents + (at - begin), PS5P_DIRECT_UNIT);
++         else
++            memset(fill, 0, PS5P_DIRECT_UNIT);
++         sceKernelMunmap(fill, PS5P_DIRECT_UNIT);
++      }
+       void *mapped = (void *)at;
+-      result = sceKernelMapDirectMemory(&mapped, PS5P_DIRECT_UNIT, at_map, PS5_KERNEL_MAP_FIXED,
+-                                        start, PS5P_PAGE);
++      if (result == 0)
++         result = sceKernelMapDirectMemory(&mapped, PS5P_DIRECT_UNIT, at_map, PS5_KERNEL_MAP_FIXED,
++                                           start, PS5P_PAGE);
+       if (result == 0 && mapped != (void *)at) {
+          sceKernelMunmap(mapped, PS5P_DIRECT_UNIT);
+          result = PS5_SHM_NO_PLACE;
+@@ -320,8 +331,6 @@ ps5_vrange_commit(void *address, size_t bytes, int protection)
+          sceKernelReleaseDirectMemory(start, PS5P_DIRECT_UNIT);
+          break;
+       }
+-      /* Direct memory comes back with what it held before (docs/PROBE.md). */
+-      memset(mapped, 0, PS5P_DIRECT_UNIT);
+       unit_insert(at, start, wanted);
+       atomic_fetch_add(&committed_bytes, PS5P_DIRECT_UNIT);
+       /* The unit's pages outside the range stay without access. */
+@@ -336,6 +345,21 @@ ps5_vrange_commit(void *address, size_t bytes, int protection)
+    return result;
+ }
+ 
++int
++ps5_vrange_commit(void *address, size_t bytes, int protection)
++{
++   return vrange_commit(address, bytes, protection, NULL);
++}
++
++int
++ps5_vrange_commit_copy(void *address, size_t bytes, int protection, const void *contents)
++{
++   const uintptr_t begin = (uintptr_t)address;
++   if (!contents || begin % PS5P_DIRECT_UNIT != 0 || bytes % PS5P_DIRECT_UNIT != 0)
++      return PS5_SHM_BAD_REQUEST;
++   return vrange_commit(address, bytes, protection, contents);
++}
++
+ int
+ ps5_vrange_decommit(void *address, size_t bytes)
+ {
+diff --git a/platform/src/threads.c b/platform/src/threads.c
+index a18cba3..b68ca70 100644
+--- a/platform/src/threads.c
++++ b/platform/src/threads.c
+@@ -91,8 +91,7 @@ stack_map(struct thread_stack *stack)
+    if (ps5p_reserve_placed(bytes + STACK_GUARD, 0, PS5P_DIRECT_UNIT, -1, &base) != 0)
+       return false;
+    int64_t start = -1;
+-   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, PS5P_DIRECT_UNIT,
+-                                     PS5_KERNEL_DIRECT_TYPE_CPU, &start) != 0) {
++   if (ps5p_allocate_direct(bytes, &start) != 0) {
+       sceKernelMunmap(base, bytes + STACK_GUARD);
+       return false;
+    }
+diff --git a/platform/tests/host_kernel.c b/platform/tests/host_kernel.c
+index 1a64d88..28f67af 100644
+--- a/platform/tests/host_kernel.c
++++ b/platform/tests/host_kernel.c
+@@ -94,11 +94,20 @@ sceKernelGetDirectMemorySize(void)
+    return DIRECT_BYTES;
+ }
+ 
+-int32_t
+-sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t length,
+-                              size_t alignment, int memory_type, int64_t *physical_start)
++static bool payload_mode;
++
++void
++host_payload_mode(bool on)
++{
++   pthread_mutex_lock(&lock);
++   payload_mode = on;
++   pthread_mutex_unlock(&lock);
++}
++
++static int32_t
++allocate_direct(int64_t search_start, int64_t search_end, size_t length, size_t alignment,
++                int64_t *physical_start)
+ {
+-   (void)memory_type;
+    if (failing(HOST_CALL_ALLOCATE))
+       return FAILED;
+    if (length == 0 || length % UNIT != 0 || alignment % UNIT != 0 || search_end <= search_start)
+@@ -130,6 +139,28 @@ sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t l
+    return (int32_t)0x8002000c;
+ }
+ 
++/* A payload has no direct memory budget of its own: the plain call is refused. */
++int32_t
++sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t length,
++                              size_t alignment, int memory_type, int64_t *physical_start)
++{
++   (void)memory_type;
++   pthread_mutex_lock(&lock);
++   const bool payload = payload_mode;
++   pthread_mutex_unlock(&lock);
++   if (payload)
++      return (int32_t)0x80020001;
++   return allocate_direct(search_start, search_end, length, alignment, physical_start);
++}
++
++int32_t
++sceKernelAllocateDirectMemoryForApp(int64_t search_start, int64_t search_end, size_t length,
++                                    size_t alignment, int memory_type, int64_t *physical_start)
++{
++   (void)memory_type;
++   return allocate_direct(search_start, search_end, length, alignment, physical_start);
++}
++
+ int32_t
+ sceKernelReleaseDirectMemory(int64_t start, size_t length)
+ {
+diff --git a/platform/tests/host_kernel.h b/platform/tests/host_kernel.h
+index e7041e9..4e0df83 100644
+--- a/platform/tests/host_kernel.h
++++ b/platform/tests/host_kernel.h
+@@ -19,6 +19,8 @@ enum {
+ /* The nth next call of that kind fails; with nth -1, every call fails until
+  * host_fail(HOST_CALL_NONE, 0). */
+ void host_fail(int call, int nth);
++/* In payload mode the plain direct-memory allocation is refused (a payload has no budget of its own); the ForApp one still works. */
++void host_payload_mode(bool on);
+ /* Direct-memory allocations outstanding. */
+ long long host_direct_allocations(void);
+ /* What sceKernelDebugOutText has written, as one string. */
+diff --git a/platform/tests/test_fdv.c b/platform/tests/test_fdv.c
+index feefdfd..c15df71 100644
+--- a/platform/tests/test_fdv.c
++++ b/platform/tests/test_fdv.c
+@@ -40,7 +40,7 @@
+ 
+ /* ---- the model ---- */
+ 
+-#define MODEL_FDS 4096
++#define MODEL_FDS 12288
+ #define MODEL_NODES 512
+ #define NODE_BYTES 64
+ 
+@@ -762,6 +762,35 @@ case_host_kernel(void)
+ 
+ /* ---- the runner ---- */
+ 
++static void
++case_more_files_than_groups_were(void)
++{
++   /* A Windows program on the console held 8294 files and then failed: groups ran out at 8192, and a file
++    * past that was never tracked, so it could not be parked (a store client's download, 2026-10-31). */
++   enum { COUNT = 10000, FILES = 4 };
++   static int fds[COUNT];
++
++   start(24, FILES, 16, 4);
++   for (int i = 0; i < COUNT; i++) {
++      char path[64];
++      snprintf(path, sizeof(path), "/data/file-%03d", 1 + i % FILES);
++      fds[i] = ps5_fdv_open(path, O_RDONLY, 0);
++      CHECK(fds[i] >= 0);
++   }
++   CHECK(most_live_files <= 24);
++   for (int i = 0; i < COUNT; i += 97) {
++      char byte;
++      CHECK(model_read(fds[i], &byte, 1) == 1);
++      CHECK(byte == expect(1 + i % FILES, 0));
++   }
++   CHECK(misuse == 0);
++   struct ps5_fdv_stats stats;
++   ps5_fdv_get_stats(&stats);
++   CHECK(stats.failures == 0 && stats.live + stats.parked == COUNT);
++   for (int i = 0; i < COUNT; i++)
++      CHECK(ps5_fdv_close(fds[i]) == 0);
++}
++
+ static void
+ run(const char *name, void (*body)(void))
+ {
+@@ -793,6 +822,7 @@ main(void)
+    run("descriptors received", case_descriptors_received);
+    run("closed while parked", case_closed_while_parked);
+    run("rewind while parked", case_rewind_while_parked);
++   run("more files than groups were", case_more_files_than_groups_were);
+    run("threads", case_threads);
+    run("host kernel", case_host_kernel);
+    printf("fdv: all passed\n");
+diff --git a/platform/tests/test_platform.c b/platform/tests/test_platform.c
+index 3646eeb..b05d028 100644
+--- a/platform/tests/test_platform.c
++++ b/platform/tests/test_platform.c
+@@ -1693,6 +1693,8 @@ test_heap(void)
+    check((uintptr_t)small % 32 == 0, "heap: blocks are 32-byte aligned");
+    check(stats.segments == 1 && host_direct_allocations() == direct_before + 1,
+          "heap: the first block maps one segment");
++   check(stats.mapped_bytes <= ((size_t)2 << 20),
++         "heap: an arena's first segment is its 2 MiB granularity, not more");
+    strcpy(small, "title heap");
+    char *grown = __wrap_realloc(small, 100000);
+    check(grown && ps5_heap_owns(grown) && strcmp(grown, "title heap") == 0,
+@@ -1745,6 +1747,33 @@ test_heap(void)
+          "heap: freeing it returns the segment's direct memory");
+    check(stats.peak_bytes >= mapped + ((size_t)100 << 20), "heap: the peak remembers it");
+ 
++   /* What a burst leaves: after most of 150 MiB is freed, a trim gives back
++    * the segments nothing is left in, wherever they lie among the ones still
++    * held (they are never joined into one). */
++   enum { BURST = 256, BURST_BLOCK = 600000 };
++   static void *burst[BURST];
++   ps5_heap_stats(&stats);
++   const size_t before_burst = stats.mapped_bytes;
++   bool burst_made = true;
++   for (int i = 0; i < BURST; i++)
++      burst_made &= (burst[i] = __wrap_malloc(BURST_BLOCK)) != NULL;
++   ps5_heap_stats(&stats);
++   const size_t burst_mapped = stats.mapped_bytes;
++   check(burst_made && burst_mapped >= before_burst + ((size_t)140 << 20) &&
++            stats.in_use_bytes >= (size_t)BURST * BURST_BLOCK && stats.in_use_bytes <= stats.mapped_bytes,
++         "heap: a burst of blocks maps their segments, counted in use");
++   for (int i = 0; i < BURST; i++)
++      if (i % 32)
++         __wrap_free(burst[i]);
++   ps5_heap_trim();
++   ps5_heap_stats(&stats);
++   check(stats.mapped_bytes <= before_burst + ((size_t)40 << 20),
++         "heap: a trim gives back the segments a burst left empty, between the ones still held");
++   check(stats.in_use_bytes >= (size_t)(BURST / 32) * BURST_BLOCK && stats.in_use_bytes <= stats.mapped_bytes,
++         "heap: the blocks kept are still counted in use");
++   for (int i = 0; i < BURST; i += 32)
++      __wrap_free(burst[i]);
++
+    /* libc's blocks stay libc's. */
+    char *foreign = strdup("libc's own");
+    check(foreign && !ps5_heap_owns(foreign), "heap: a libc block is not the heap's");
+@@ -1768,6 +1797,27 @@ test_heap(void)
+    check(kept && ps5_heap_owns(kept), "heap: the next request is the heap's again");
+    __wrap_free(kept);
+ 
++   /* A payload's plain allocation is refused; the heap takes ForApp pages instead and keeps serving, with no fallback to libc. */
++   ps5_heap_stats(&stats);
++   const unsigned long long fallbacks_before_payload = stats.libc_fallbacks;
++   host_payload_mode(true);
++   void *payload_block = __wrap_malloc((size_t)96 << 20);
++   host_payload_mode(false);
++   ps5_heap_stats(&stats);
++   check(payload_block && ps5_heap_owns(payload_block) && stats.libc_fallbacks == fallbacks_before_payload,
++         "heap: a payload's refused plain allocation is served through ForApp");
++   __wrap_free(payload_block);
++   /* Refused twice (neither call has memory) the request still falls back. */
++   host_payload_mode(true);
++   host_fail(HOST_CALL_ALLOCATE, -1);
++   void *both_refused = __wrap_malloc((size_t)96 << 20);
++   host_fail(HOST_CALL_NONE, 0);
++   host_payload_mode(false);
++   ps5_heap_stats(&stats);
++   check(both_refused && !ps5_heap_owns(both_refused) && stats.libc_fallbacks == fallbacks_before_payload + 1,
++         "heap: with ForApp refused as well, libc serves it");
++   __wrap_free(both_refused);
++
+    /* getline grows a heap buffer with the heap. */
+    char text[] = "first line\nsecond, longer line that has to grow the buffer past its start\n";
+    FILE *stream = fmemopen(text, strlen(text), "r");
+@@ -1795,7 +1845,7 @@ test_heap(void)
+    }
+    check(threads_intact, "heap: eight threads allocating and freeing keep every block intact");
+    ps5_heap_stats(&stats);
+-   check(stats.arenas > 1 && stats.arenas <= 8, "heap: allocating threads have arenas of their own");
++   check(stats.arenas > 1 && stats.arenas <= 32, "heap: allocating threads have arenas of their own");
+ 
+    /* Blocks one thread allocated, freed and resized by others. */
+    enum { handed = 4096 };

@@ -1,0 +1,140 @@
+# Compiles Afterlife on GitHub's machines, for the owner of a PRIVATE copy of this repository, and keeps the result as a
+# release of that private copy. Afterlife on the owner's console can fetch it from there (Settings > Afterlife > Updates
+# from GitHub).
+#
+# Never in a public repository: anyone could download the finished app there, which its licences do not allow.
+name: Compile Afterlife
+
+on:
+  workflow_dispatch:
+    inputs:
+      again:
+        description: Compile even if this version is there already
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: compile
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: Starocean101/Afterlife-PS3-emulator-for-PS5-
+
+jobs:
+  public:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: |
+          echo "This repository is public, so nothing is compiled here: anyone could download the finished app, and its licences do not allow that. Make a private copy (Use this template > Private) and compile there." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+  compile:
+    if: ${{ github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Take the newest source
+        if: ${{ github.repository != env.UPSTREAM }}
+        run: |
+          # A copy made from the template does not follow it by itself
+          if git fetch -q --depth 1 "https://github.com/$UPSTREAM.git" main 2>/dev/null; then
+            git checkout -q FETCH_HEAD -- VERSION patches build
+            echo "Source: $UPSTREAM, $(git rev-parse --short FETCH_HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "$UPSTREAM cannot be read from here: this copy's own source is used" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Which version
+        id: which
+        run: |
+          . ./VERSION
+          [[ $build =~ ^[0-9]+$ && $version =~ ^[0-9.]+$ ]]
+          { echo "build=$build"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+          if gh release view "build-$build" > /dev/null 2>&1 && [[ ${{ inputs.again }} != true ]]; then
+            echo "go=no" >> "$GITHUB_OUTPUT"
+            echo "Build $build is there already." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "go=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Make room
+        if: steps.which.outputs.go == 'yes'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Compilers
+        if: steps.which.outputs.go == 'yes'
+        run: sudo bash build/setup-ubuntu.sh
+
+      - name: The tools of an earlier run
+        id: tools
+        if: steps.which.outputs.go == 'yes'
+        uses: actions/cache/restore@v4
+        with:
+          path: work/tools.tar.zst
+          key: tools-${{ hashFiles('build/*.sh', 'patches/rpcs3-ps5.patch', 'patches/ps5-payload-sdk.patch', 'patches/ps5-vulkan.patch') }}
+
+      - name: Compiled parts of an earlier run
+        if: steps.which.outputs.go == 'yes'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+
+      - name: Source
+        if: steps.which.outputs.go == 'yes'
+        run: |
+          ccache --max-size 2G
+          bash build/build.sh sources
+
+      - name: Tools
+        if: steps.which.outputs.go == 'yes'
+        run: bash build/build.sh tools pack
+
+      - name: Keep the tools
+        if: steps.which.outputs.go == 'yes' && steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: work/tools.tar.zst
+          key: ${{ steps.tools.outputs.cache-primary-key }}
+
+      - name: Afterlife
+        if: steps.which.outputs.go == 'yes'
+        run: bash build/build.sh app
+
+      - name: Keep the compiled parts
+        if: ${{ !cancelled() && steps.which.outputs.go == 'yes' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.run_id }}
+
+      - name: Put it where the console finds it
+        if: steps.which.outputs.go == 'yes'
+        env:
+          BUILD: ${{ steps.which.outputs.build }}
+          VERSION: ${{ steps.which.outputs.version }}
+        run: |
+          mkdir out && cp work/rpcs3-PS5/dist/PPSA99300/eboot.bin out/
+          (cd work/rpcs3-PS5/dist && zip -qr "$GITHUB_WORKSPACE/out/PPSA99300.zip" PPSA99300)
+          cd out && sha256sum eboot.bin PPSA99300.zip | tee SHA256SUMS
+          # Once more, in case the repository was made public while this ran
+          [[ $(gh api "repos/$GITHUB_REPOSITORY" --jq .private) == true ]]
+          if gh release view "build-$BUILD" > /dev/null 2>&1; then
+            gh release upload "build-$BUILD" eboot.bin PPSA99300.zip SHA256SUMS --clobber
+          else
+            gh release create "build-$BUILD" eboot.bin PPSA99300.zip SHA256SUMS --target "$GITHUB_SHA" --title "Afterlife $VERSION (build $BUILD)" \
+              --notes "For your own console only. PPSA99300.zip is the whole app, for the first time; eboot.bin is all an update needs."
+          fi
+          echo "Afterlife $VERSION, build $BUILD, is ready." >> "$GITHUB_STEP_SUMMARY"
