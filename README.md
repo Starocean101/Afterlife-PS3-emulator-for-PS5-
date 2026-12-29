@@ -14,15 +14,31 @@ Made by **StarOcean101**.
 > **Source code only. Build it for your own console and do not share the finished app.**
 > The licences of its parts do not allow the built `eboot.bin` to be passed on (see [Licences](#licences)). There are no games, firmware, keys or licence files here, and requests for them will be closed.
 
+![Afterlife's title screen](screenshots/title.jpg)
+
 ![Afterlife's menu, with FINAL FANTASY XIII-2 selected](screenshots/menu.jpg)
+
+**On this page:** [Screenshots](#screenshots) · [What it does](#what-it-does) · [Tested games](#tested-games) · [Developers' options](#developers-options) · [What you need](#what-you-need) · [Building it yourself](#building-it-yourself) · [Let GitHub compile it](#let-github-compile-it-for-you) · [First start](#first-start) · [Known problems](#known-problems)
+
+## Screenshots
+
+**On a real PS5** (photos of a TV, with builds before 1.0)
 
 | Playing: FINAL FANTASY XIII-2 | The game's memory, live |
 | --- | --- |
 | ![A fight in FINAL FANTASY XIII-2](screenshots/ffxiii2-battle.jpg) | ![The memory page over the running game](screenshots/memory.jpg) |
 
-*Photos of a TV, taken on a real PS5 with builds before 1.0.*
+![Storage: the size of every game](screenshots/storage.jpg)
 
-**On this page:** [What it does](#what-it-does) · [Tested games](#tested-games) · [Developers' options](#developers-options) · [What you need](#what-you-need) · [Building it yourself](#building-it-yourself) · [Let GitHub compile it](#let-github-compile-it-for-you) · [First start](#first-start) · [Known problems](#known-problems)
+**The menus** (drawn on a PC by the app's own menu code with example data, so the letters look a little different on the console and some button signs are missing)
+
+| Settings: picture | Settings: on screen |
+| --- | --- |
+| ![Picture settings](screenshots/settings-picture.png) | ![On-screen settings](screenshots/settings-on-screen.png) |
+| **Settings: Afterlife** | **A game's options** |
+| ![Afterlife's own settings](screenshots/settings-afterlife.png) | ![The options of a game](screenshots/game-options.png) |
+| **Installing packages** | **Finding a value in a game's memory** |
+| ![The list of packages to install](screenshots/install-packages.png) | ![Finding a value in memory](screenshots/find-a-value.png) |
 
 ## What it does
 
