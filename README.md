@@ -18,7 +18,33 @@ Made by **StarOcean101**.
 
 ![Afterlife's menu, with FINAL FANTASY XIII-2 selected](screenshots/menu.jpg)
 
-**On this page:** [Screenshots](#screenshots) · [What it does](#what-it-does) · [Tested games](#tested-games) · [Developers' options](#developers-options) · [What you need](#what-you-need) · [Building it yourself](#building-it-yourself) · [Let GitHub compile it](#let-github-compile-it-for-you) · [First start](#first-start) · [Known problems](#known-problems)
+**On this page:** [New in 1.01](#new-in-101) · [Screenshots](#screenshots) · [What it does](#what-it-does) · [Tested games](#tested-games) · [Developers' options](#developers-options) · [What you need](#what-you-need) · [Building it yourself](#building-it-yourself) · [Let GitHub compile it](#let-github-compile-it-for-you) · [First start](#first-start) · [Known problems](#known-problems)
+
+## New in 1.01
+
+Build 70, January 1, 2027. The first version after 1.0 (build 57).
+
+> [!IMPORTANT]
+> **1.01 has not been started on a console yet.** The newest build with results from a real PS5 is 59. Everything after it was tested on a PC only. If 1.01 gives you trouble, your previous version is still there: in Afterlife's own folder, delete `eboot.bin` and rename `eboot.bin.old` to `eboot.bin`.
+
+**Fixed**
+
+- Typing an address in **Memory and live cheats** no longer crashes.
+- Two waiting threads that wake each other can no longer block for good.
+- The emulator counts the 13 CPU threads a PS5 app really has, and not 16.
+- Starting, stopping and changing games: several mix-ups between one game and the next. Restarting a game keeps its chosen settings.
+- A save's backup is kept when it is the only copy left.
+- The in-game menu no longer slows down the game behind it.
+- Some uncompressed FINAL FANTASY XIII-2 textures looked scrambled in the file viewer.
+
+**New**
+
+- Textures of your own, or from PC mods, for FINAL FANTASY XIII-2: **Put in textures**, in the game's options. Its models' textures open in the viewer and can be copied out as DDS files.
+- A map of where the console's memory is, and a switch that gives empty memory back after a game (**Settings > Afterlife > Memory**).
+- Two more choices under **Settings > Advanced**: how many of the game's threads run at once, and the SPU block size.
+- Much more in the log about speed: what the graphics thread and the SPUs spend their time on, every ten seconds.
+
+**To try: speed tests.** In the in-game settings under **PS5 speed tests** there are 11 switches, all off. Some of them repair real faults, like a signal that a waiting SPU can miss (test 11), a timer that goes off too late (test 9), or mistakes with render targets (test 7). They stay off until they have proved themselves on a console. If you try them, please open an issue and say what changed.
 
 ## Screenshots
 
@@ -72,13 +98,13 @@ PSN sign-in is off. Live cheats, memory tools and developer options are off duri
 
 ## Tested games
 
-All on one PS5 with firmware 13.20, over several builds before 1.0. "Tested" means what was really tried, not that the whole game works.
+All on one PS5 with firmware 13.20, with builds up to 59. "Tested" means what was really tried, not that the whole game works.
 
 | Game | Serial | How far it got | Speed |
 | --- | --- | --- | --- |
-| **FINAL FANTASY XIII-2** | BLUS30776, 01.06 | Many sessions of up to 50 minutes: exploring, fights, saves, films, trophies, add-ons | About 30 fps in play, with some dips. About 55 in the menu |
+| **FINAL FANTASY XIII-2** | BLUS30776, 01.06 | Many sessions of up to an hour: exploring, fights, saves, films, trophies, add-ons | About 30 fps in play, 27 to 29 in heavy scenes. About 55 in the menu |
 | **Burn Zombie Burn!** | NPEB00059, 01.00 | One session of about 40 minutes | About 30 fps |
-| **SOULCALIBUR V** | BLUS30736, 01.00 | Starts and runs. Only about 3 minutes tried | 24 to 53 fps, mostly 40 to 50 |
+| **SOULCALIBUR V** | BLUS30736, 01.03 | Menus, films and fights, for some minutes each | 38 to 57 fps, mostly just above 50 (the game aims for 60) |
 | **Hyperdimension Neptunia** | BLUS30701, 01.00 | Starts and runs. Only about a minute tried | 48 to 60 fps |
 | God of War: Ascension | BCUS98232 | Disc copied. **Not started yet** | |
 | STAR OCEAN: THE LAST HOPE INTERNATIONAL | | Disc copied. **Not started yet** | |
@@ -104,7 +130,7 @@ How to use them:
 
 Only **No damage: you** has been confirmed on a console so far, by changing its place in memory by hand (01.06). The others come from reading the game's program.
 
-[`debug-packs/`](debug-packs) lists 32 options for each version, including a 60 fps mode and the makers' boot menu, and explains how to write a pack for another game. **Afterlife 1.0 does not load those packs yet.** Until it does, the 15 above are the ones that work from the menu.
+[`debug-packs/`](debug-packs) lists 32 options for each version, including a 60 fps mode and the makers' boot menu, and explains how to write a pack for another game. **Afterlife does not load those packs yet.** Until it does, the 15 above are the ones that work from the menu.
 
 ## What you need
 
@@ -129,7 +155,7 @@ build/build.sh               # everything else; the app ends up in work/rpcs3-PS
 
 When it is done, continue with [First start](#first-start). If you already have Afterlife, only `eboot.bin` is needed: put it in `/data/afterlife/update/` on the console, start Afterlife, close it, and open it again.
 
-These patches give exactly the source that build 57 was compiled from. The two scripts themselves have not been run on an empty machine yet; if one stops, open an issue with its last lines.
+These patches give exactly the source that build 70 was compiled from. The two scripts themselves have not been run on an empty machine yet; if one stops, open an issue with its last lines.
 
 What `build.sh` does, step by step, for other systems (the [rpcs3-PS5 README](https://github.com/lavavex/rpcs3-PS5#what-you-need) lists what they need):
 
@@ -229,7 +255,9 @@ The first start of a game is slow, because its code and graphics programs are tr
 ## Known problems
 
 - Few games have been tested: see [Tested games](#tested-games).
-- Version 1.0 itself (build 57) is new. It fixes a crash in **Memory and live cheats** when an address was typed; that fix was tested on a PC, not yet on a console.
+- Version 1.01 itself (build 70) has not been tested on a console yet: see [New in 1.01](#new-in-101).
+- Textures put into FINAL FANTASY XIII-2 have been checked on a PC only.
+- In SOULCALIBUR V the game leaves pictures out when drawing is late, so it looks less smooth while the fight keeps its speed.
 - In FINAL FANTASY XIII-2, the health and battle bars sometimes appear white. The cause is not known yet.
 - The first minutes of a new game can stutter while its graphics are being translated.
 - Most of the developers' options have not been tried on a console.
@@ -255,6 +283,7 @@ Afterlife stands on other people's work.
 | RPCS3-5 | owenksmith24-tech | How the drive behaves after rest mode |
 | [Apollo Save Tool](https://github.com/bucanero/apollo-lib) | Bucanero and its cheat authors | Save cheats and their format |
 | [WhiteBinTools](https://github.com/Surihix/WhiteBinTools) | Surihix and the LR Research Team | How the FINAL FANTASY XIII games keep their files |
+| [Chronostasis](https://github.com/Princesseuh/chronostasis) | Princesseuh | How FINAL FANTASY XIII-2 keeps its textures and models |
 | Artemis PS3 | Dnawrkshp and its code authors | The format of live codes |
 | [RPCS3toArtemisPatches](https://github.com/DoSpamu/RPCS3toArtemisPatches) | DoSpamu | The code collection |
 | [The Cutting Room Floor](https://tcrf.net) | Its members | How FINAL FANTASY XIII-2's debug mode is reached |
@@ -262,7 +291,9 @@ Afterlife stands on other people's work.
 | Shinonome font | Yasuyuki Furukawa and the /efont/ project | Letters for the developers' boot menu in the debug packs (public domain) |
 | LLVM, FFmpeg, wolfSSL, DejaVu Sans and many libraries | Their authors | Everything in between |
 
-Much of Afterlife's code was written with Claude, Anthropic's AI model, directed and tested by StarOcean101.
+IBM's public Cell manuals (Cell Broadband Engine Architecture and Programming Handbook) were used to check how the SPUs should behave.
+
+Much of Afterlife's code was written with Claude, Anthropic's AI model, and with Astra, used through ChatGPT, directed and tested by StarOcean101.
 
 ## Licences
 

@@ -1,3 +1,289 @@
+diff --git a/tooling/native/app_crt.cpp b/tooling/native/app_crt.cpp
+index f6cbd54..eb5ebc2 100644
+--- a/tooling/native/app_crt.cpp
++++ b/tooling/native/app_crt.cpp
+@@ -16,6 +16,9 @@ using Initializer = void (*)();
+ 
+ extern "C"
+ {
++#ifdef AFTERLIFE_PS5_TLS_PROBE
++    void afterlife_tls_start();
++#endif
+     void _init_env(void *process_parameters);
+     void ps5_fp_ieee(void);
+     int atexit(Destructor callback);
+@@ -80,6 +83,9 @@ _start(void *process_parameters, Destructor loader_teardown)
+         (void)atexit(loader_teardown);
+     (void)atexit(_fini);
+     _init();
++#ifdef AFTERLIFE_PS5_TLS_PROBE
++    afterlife_tls_start();
++#endif
+     const int status = application_main(argc, argv, nullptr);
+     catchReturnFromMain(status);
+     exit(status);
+diff --git a/tooling/native/elf_object.cpp b/tooling/native/elf_object.cpp
+index 964a0ce..5f5ecb8 100644
+--- a/tooling/native/elf_object.cpp
++++ b/tooling/native/elf_object.cpp
+@@ -227,13 +227,34 @@ Object read_object(std::span<const std::uint8_t> data, std::string origin)
+     return object;
+ }
+ 
+-Image read_image(std::span<const std::uint8_t> data, std::string origin)
++Image read_image(std::span<const std::uint8_t> data, std::string origin, bool native_tls)
+ {
+     require(u16(data, 0x10) == 3, "link output is not an ELF shared image: " + origin);
+     const ParsedSections parsed = sections(data);
+     Image image;
+     image.origin = std::move(origin);
+     image.entry = u64(data, 0x18);
++    if (native_tls)
++    {
++        // Preserve the PT_TLS that lld used when resolving signed TPOFF displacements.
++        const auto offset = u64(data, 0x20);
++        const auto count = u16(data, 0x38);
++        require(u16(data, 0x36) == 56 && range(offset, count * 56, data.size()),
++                "bad ELF64 program header table");
++        for (std::size_t i = 0; i < count; ++i)
++        {
++            const auto at = offset + i * 56;
++            if (u32(data, at) != 7) // PT_TLS
++                continue;
++            require(image.tls.memory_size == 0 && u64(data, at + 40) != 0,
++                    "empty or duplicate PT_TLS");
++            image.tls = {u64(data, at + 8), u64(data, at + 16), u64(data, at + 32),
++                         u64(data, at + 40), u64(data, at + 48)};
++            require(range(image.tls.offset, image.tls.file_size, data.size()),
++                    "PT_TLS template outside PIE");
++        }
++        require(image.tls.memory_size != 0, "link-tls requires PT_TLS in the PIE linker script");
++    }
+     image.sections.reserve(parsed.raw.size());
+     for (std::size_t i = 0; i < parsed.raw.size(); ++i)
+     {
+diff --git a/tooling/native/elf_object.hpp b/tooling/native/elf_object.hpp
+index 91928f7..968810d 100644
+--- a/tooling/native/elf_object.hpp
++++ b/tooling/native/elf_object.hpp
+@@ -127,8 +127,14 @@ struct Object
+     std::map<std::size_t, std::vector<Relocation>> relocations;
+ };
+ 
++struct TlsLayout
++{
++    std::uint64_t offset{}, address{}, file_size{}, memory_size{}, alignment{};
++};
++
+ struct Image
+ {
++    TlsLayout tls{};
+     std::string origin;
+     std::uint64_t entry{};
+     std::vector<Section> sections;
+@@ -146,7 +152,8 @@ struct Stub
+ 
+ [[nodiscard]] Bytes read_file(const std::filesystem::path &path);
+ [[nodiscard]] Object read_object(std::span<const std::uint8_t> data, std::string origin);
+-[[nodiscard]] Image read_image(std::span<const std::uint8_t> data, std::string origin);
++[[nodiscard]] Image read_image(std::span<const std::uint8_t> data, std::string origin,
++                               bool native_tls = false);
+ [[nodiscard]] Stub read_stub(std::span<const std::uint8_t> data, std::string origin);
+ 
+ } // namespace ps5::elf
+diff --git a/tooling/native/native_app_builder.cpp b/tooling/native/native_app_builder.cpp
+index 8c3b055..66232e7 100644
+--- a/tooling/native/native_app_builder.cpp
++++ b/tooling/native/native_app_builder.cpp
+@@ -223,7 +223,7 @@ int self_command(std::span<char *> args)
+     return 0;
+ }
+ 
+-int link_command(std::span<char *> args)
++int link_command(std::span<char *> args, bool native_tls)
+ {
+     const auto input_name = option(args, "--in");
+     const auto output_name = option(args, "--out");
+@@ -231,7 +231,7 @@ int link_command(std::span<char *> args)
+         throw std::runtime_error("link requires --in and --out");
+     const std::filesystem::path input_path{std::string{*input_name}};
+     const Bytes input = read_file(std::filesystem::absolute(input_path));
+-    const auto image = ps5::elf::read_image(input, input_path.string());
++    const auto image = ps5::elf::read_image(input, input_path.string(), native_tls);
+ 
+     std::vector<ps5::elf::Stub> stubs;
+     for (std::string_view name : options(args, "--stub"))
+@@ -281,7 +281,7 @@ void usage()
+               << "  ps5-native-tool self --sign --in <elf> --out <fself> [options]\n"
+               << "  ps5-native-tool self --extract --file <fself> --out <elf>\n"
+               << "  ps5-native-tool self --inspect --file <module>\n"
+-              << "  ps5-native-tool link --in <llvm-pie> --out <ps5-elf>"
++              << "  ps5-native-tool link|link-tls --in <llvm-pie> --out <ps5-elf>"
+                  " (--stub <sdk-so>... | --stub-dir <sdk-lib>)\n";
+ }
+ 
+@@ -299,8 +299,9 @@ int main(int argc, char **argv)
+         const std::span<char *> args{argv + 2, static_cast<std::size_t>(argc - 2)};
+         if (std::string_view{argv[1]} == "self")
+             return self_command(args);
+-        if (std::string_view{argv[1]} == "link")
+-            return link_command(args);
++        const bool native_tls = std::string_view{argv[1]} == "link-tls";
++        if (native_tls || std::string_view{argv[1]} == "link")
++            return link_command(args, native_tls);
+         usage();
+         return 2;
+     }
+diff --git a/tooling/native/ps5-pie.ld b/tooling/native/ps5-pie.ld
+index 91fd169..6cd2f3c 100644
+--- a/tooling/native/ps5-pie.ld
++++ b/tooling/native/ps5-pie.ld
+@@ -16,6 +16,7 @@ PHDRS {
+     relro PT_LOAD FLAGS (0x6);
+     data PT_LOAD FLAGS (0x6);
+     dynamic PT_DYNAMIC FLAGS (0x6);
++    tls PT_TLS FLAGS (0x4);
+ }
+ 
+ SECTIONS {
+@@ -69,8 +70,9 @@ SECTIONS {
+         *(.dynamic)
+     } : data : dynamic
+     .data : { *(.data .data.*) } : data
+-    .tdata : { *(.tdata .tdata.*) } : data
+-    .tbss : { *(.tbss .tbss.*) } : data
++    /* Start the template on its strongest alignment even for a stricter .tbss. */
++    .tdata : ALIGN(MAX(1, ALIGNOF(.tbss))) { *(.tdata .tdata.*) } : data : tls
++    .tbss : { *(.tbss .tbss.*) } : data : tls
+     .bss : {
+         *(.bss .bss.*)
+         *(COMMON)
+diff --git a/tooling/native/sce_module_writer.cpp b/tooling/native/sce_module_writer.cpp
+index 25e8fc2..b248582 100644
+--- a/tooling/native/sce_module_writer.cpp
++++ b/tooling/native/sce_module_writer.cpp
+@@ -628,7 +628,9 @@ Bytes write_executable(const Image &image, std::span<const Stub> stubs, const Op
+     std::uint64_t tls_start = 0;
+     std::uint64_t tls_file_end = 0;
+     std::uint64_t tls_memory_end = 0;
+-    std::uint64_t tls_alignment = 0x20;
++    std::uint64_t tls_alignment = 1;
++    const auto &tls = image.tls;
++    const bool native_tls = tls.memory_size != 0;
+ 
+     for (const Section &input : image.sections)
+     {
+@@ -639,8 +641,12 @@ Bytes write_executable(const Image &image, std::span<const Stub> stubs, const Op
+         {
+             text_end = std::max(text_end, end);
+         }
+-        else if (input.tls())
++        else if (input.tls() && input.size)
+         {
++            require(native_tls, "unexpected native TLS in emulated title");
++            require((input.name == ".tdata" && !input.no_bits() &&
++                     input.file_offset == tls.offset) ||
++                    (input.name == ".tbss" && input.no_bits()), "unexpected TLS layout");
+             if (tls_start == 0)
+                 tls_start = input.address;
+             tls_start = std::min(tls_start, input.address);
+@@ -667,6 +673,22 @@ Bytes write_executable(const Image &image, std::span<const Stub> stubs, const Op
+             ro_end = std::max(ro_end, end);
+         }
+     }
++    if (native_tls)
++    {
++        // .tbss can overlap ordinary .bss and has no file bytes. Keep the full
++        // template in the data mapping and away from the new dynamic metadata.
++        require(tls_start && tls.address == tls_start &&
++                    tls.memory_size == tls_memory_end - tls_start &&
++                    tls.file_size == (tls_file_end ? tls_file_end - tls_start : 0) &&
++                    tls.alignment == tls_alignment && tls_start % tls_alignment == 0,
++                "PIE PT_TLS disagrees with the aligned .tdata/.tbss template");
++        require(data_start == dynamic_source.address && tls_start >= data_start &&
++                    tls.offset == dynamic_source.file_offset + (tls_start - data_start),
++                "PT_TLS does not map through the writable PT_LOAD");
++        data_stored_end = std::max(data_stored_end, tls_start + tls.file_size);
++        data_end = std::max(data_end, tls_memory_end);
++        copied_file_end = std::max(copied_file_end, tls.offset + tls.file_size);
++    }
+     require(relro_start != std::numeric_limits<std::uint64_t>::max(),
+             "LLVM-linked image has no GOT/RELRO region");
+     if (ro_start == std::numeric_limits<std::uint64_t>::max())
+@@ -684,6 +706,10 @@ Bytes write_executable(const Image &image, std::span<const Stub> stubs, const Op
+     const std::uint64_t relro_end = blocks_address + blocks.data.size();
+     require(relro_end <= data_start, "LLVM layout leaves no room for PS5 process parameters");
+ 
++    if (native_tls)
++        require(relro_start + align_up(relro_end - relro_start, kPage) <= data_start,
++                "page-rounded RELRO overlaps the writable PT_LOAD");
++
+     std::vector<Import> imports;
+     std::vector<const Stub *> module_order;
+     for (const std::string &needed : image.needed)
+@@ -697,6 +723,9 @@ Bytes write_executable(const Image &image, std::span<const Stub> stubs, const Op
+     {
+         const elf::Symbol &symbol = image.dynamic_symbols[i];
+         require(symbol.undefined(), "native converter does not yet publish application exports");
++        if (native_tls)
++            require(symbol.type() != elf::kTypeTls && symbol.name != "__tls_get_addr",
++                    "link-tls requires title-local TLS, found " + symbol.name);
+         const Stub *provider = nullptr;
+         for (const Stub *candidate : module_order)
+         {
+@@ -760,6 +789,22 @@ Bytes write_executable(const Image &image, std::span<const Stub> stubs, const Op
+ 
+     std::vector<DynamicRelocation> source_relocations =
+         read_relocations(optional_section(image, ".rela.dyn"));
++    const Section *source_plt = optional_section(image, ".rela.plt");
++    if (native_tls)
++    {
++        // No dynamic TLS mechanism is assumed. Keep ordinary pointer fixups,
++        // including R_X86_64_RELATIVE initializers in the TLS template.
++        const auto check = [](const DynamicRelocation &relocation)
++        {
++            const auto kind = static_cast<std::uint32_t>(relocation.info);
++            require(kind == 1 || kind == 6 || kind == 7 || kind == kRelRelative,
++                    "unverified dynamic relocation in link-tls: " + std::to_string(kind));
++        };
++        for (const auto &relocation : source_relocations)
++            check(relocation);
++        for (const auto &relocation : read_relocations(source_plt))
++            check(relocation);
++    }
+     std::vector<DynamicRelocation> relative;
+     std::vector<DynamicRelocation> symbolic;
+     for (const DynamicRelocation &relocation : source_relocations)
+@@ -786,7 +831,6 @@ Bytes write_executable(const Image &image, std::span<const Stub> stubs, const Op
+     const std::size_t relative_count = relocations.size();
+     relocations.insert(relocations.end(), symbolic.begin(), symbolic.end());
+     const Bytes rela_dynamic = write_relocations(relocations);
+-    const Section *source_plt = optional_section(image, ".rela.plt");
+     const Bytes rela_plt = source_plt == nullptr ? Bytes{} : source_plt->data;
+     const Bytes note = build_note();
+ 
+@@ -873,8 +917,6 @@ Bytes write_executable(const Image &image, std::span<const Stub> stubs, const Op
+         eh_header != nullptr ? eh_header->file_offset : section(image, ".eh_frame").file_offset;
+     const std::uint64_t data_file = dynamic_source.file_offset;
+     const std::uint64_t data_file_size = std::max<std::uint64_t>(8, data_stored_end - data_start);
+-    const std::uint64_t tls_file = tls_start == 0 ? relro_file + (relro_end - relro_start)
+-                                                  : relro_file + (tls_start - relro_start);
+     const std::uint64_t eh_address = eh_header == nullptr ? ro_start : eh_header->address;
+     const std::uint64_t eh_file = eh_header == nullptr ? ro_file : eh_header->file_offset;
+     const std::uint64_t eh_size = eh_header == nullptr ? 0 : eh_header->size;
+@@ -891,9 +933,9 @@ Bytes write_executable(const Image &image, std::span<const Stub> stubs, const Op
+          process_parameters.size(), process_parameters.size(), 8},
+         {kProgramDynamic, kFlagRead | kFlagWrite, dynamic_file_at(dynamic_address), dynamic_address,
+          dynamic.size(), dynamic.size(), 8},
+-        {kProgramTls, kFlagRead, tls_start == 0 ? relro_file : tls_file,
+-         tls_start == 0 ? relro_start : tls_start, tls_start == 0 ? 0 : tls_file_end - tls_start,
+-         tls_start == 0 ? 0 : tls_memory_end - tls_start, tls_start == 0 ? 1 : tls_alignment},
++        {kProgramTls, kFlagRead, native_tls ? tls.offset : relro_file,
++         native_tls ? tls.address : relro_start, tls.file_size, tls.memory_size,
++         native_tls ? tls.alignment : 1},
+         {kProgramGnuEhFrame, kFlagRead, eh_file, eh_address, eh_size, eh_size, 4},
+         {kProgramLoad, 0, dynamic_file, dynamic_base, dynamic_end - dynamic_base,
+          dynamic_end - dynamic_base, kPage},
 diff --git a/tools/build-radv.sh b/tools/build-radv.sh
 index cefa742..dbbaf3b 100644
 --- a/tools/build-radv.sh

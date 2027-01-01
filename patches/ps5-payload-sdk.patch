@@ -1,26 +1,41 @@
 diff --git a/platform/include/ps5platform/heap.h b/platform/include/ps5platform/heap.h
-index ca7e417..368beb9 100644
+index ca7e417..80ee6fe 100644
 --- a/platform/include/ps5platform/heap.h
 +++ b/platform/include/ps5platform/heap.h
-@@ -11,7 +11,7 @@
+@@ -11,9 +11,9 @@
   *
   * The title heap serves the title's own allocations from direct memory:
   * dlmalloc 2.8.6 (src/dlmalloc, MIT) as locked mspaces, one for each
 - * allocating thread up to eight, whose segments are direct memory mapped CPU
+- * read-write inside one reserved range, so a pointer is the heap's exactly
+- * when it lies in that range; a block goes back to its own mspace from any
 + * allocating thread up to thirty-two, whose segments are direct memory mapped CPU
-  * read-write inside one reserved range, so a pointer is the heap's exactly
-  * when it lies in that range; a block goes back to its own mspace from any
++ * read-write inside one reserved range. The ownership check excludes any
++ * intervals lost on reservation errors. A block goes back to its own mspace from any
   * thread. libc's private heap is
-@@ -62,12 +62,31 @@ struct ps5_heap_stats {
+  * left to the system libraries, which allocate from it themselves.
+  *
+@@ -62,12 +62,78 @@ struct ps5_heap_stats {
     unsigned segments;
     /* Allocations the heap could not serve and libc did. */
     unsigned long long libc_fallbacks;
 -   /* The arenas made so far: one for each allocating thread, up to eight. */
 +   /* The arenas made so far: one for each allocating thread, up to thirty-two. */
     unsigned arenas;
-+   /* What the arenas hold in blocks handed out; the rest of mapped_bytes is
-+    * free inside their segments. */
++   /* Arena in-use accounting, including allocator overhead, less the full
++    * size of all internally held hollow and quarantined chunks. */
 +   size_t in_use_bytes;
++   /* Bytes actually released under held blocks (including failed refills).
++    * mapped_bytes already excludes them. Direct bytes owned but not mapped
++    * after a kernel error are reported separately in stranded_bytes. */
++   size_t hollow_bytes;
++   size_t stranded_bytes;
++   /* Full chunk sizes, including edges and any holes. A subset of held
++    * blocks. These are never handed back to the allocator. */
++   size_t quarantined_bytes;
++   unsigned hollow_blocks;
++   unsigned quarantined_blocks;
++   bool hollow_enabled;
  };
  
 +/* Gives back each arena's free top and its segments with nothing in them. A
@@ -32,6 +47,42 @@ index ca7e417..368beb9 100644
 +
  void ps5_heap_stats(struct ps5_heap_stats *stats);
  
++/* Off until explicitly probed on the native app. A failure latches off
++ * further hollowing for this process. Serialize the idle/launch decision
++ * in the caller. Refill outstanding blocks before launch even if disabled.
++ * A repeated hollow before refill is a no-op. Returns bytes released. */
++bool ps5_heap_hollow_test(void);
++size_t ps5_heap_hollow(void);
++void ps5_heap_refill(void);
++
++#define PS5_HEAP_BINS 5
++#define PS5_HEAP_TOP 5
++struct ps5_heap_arena_report {
++   unsigned index; /* zero based */
++   size_t free_bytes;
++   size_t whole_unit_bytes;
++   size_t bins[PS5_HEAP_BINS];
++};
++
++struct ps5_heap_report {
++   /* Free spans visible to inspect_all, excluding its bookkeeping. Bins
++    * by span length: <256, <4096, <65536, <524288, and >=524288 bytes.
++    * whole_unit_bytes counts only fully enclosed, aligned 64 KiB units. */
++   size_t free_bytes;
++   size_t whole_unit_bytes;
++   size_t bins[PS5_HEAP_BINS];
++   unsigned arena_count;
++   unsigned top_count;
++   struct ps5_heap_arena_report top[PS5_HEAP_TOP]; /* descending free bytes */
++   /* Wall time including lock waits, zero if timing is unavailable. */
++   uint64_t elapsed_ns;
++   uint64_t slowest_arena_ns;
++};
++
++/* Diagnostic only, on request. Walks one locked arena at a time. Neither
++ * this nor stats is an instantaneous snapshot across concurrent arenas. */
++void ps5_heap_report(struct ps5_heap_report *out);
++
 +/* A title's own look at what it allocates (a profile of its heap by caller):
 + * the wraps call allocated with every block they hand out and freed with every
 + * block they take back, libc's fallbacks included; a realloc is the old block
@@ -75,11 +126,99 @@ index a441450..97c26a9 100644
  int ps5_vrange_decommit(void *address, size_t bytes);
  
  struct ps5_shm_stats {
+diff --git a/platform/src/dlmalloc/SOURCE b/platform/src/dlmalloc/SOURCE
+index 6e5defc..78467df 100644
+--- a/platform/src/dlmalloc/SOURCE
++++ b/platform/src/dlmalloc/SOURCE
+@@ -1,4 +1,6 @@
+ dlmalloc 2.8.6 (Doug Lea, 2023 MIT-licensed release), from https://gee.cs.oswego.edu/pub/misc/malloc.c
+ sha256 be7be56b40b4b31417e74e77687f9b96127ea6cae534cf236aee40a4c739508d
+-Unmodified. src/dlmalloc/mspace.c configures it as one locked mspace whose
++The hash above identifies the upstream file. Local change: relaxed atomic
++chunk-header reads and PINUSE updates for FOOTERS plus USE_LOCKS. See the
++comment above read_head. mspace.c configures locked mspaces whose
+ segments src/heap.c maps from direct memory.
+diff --git a/platform/src/dlmalloc/malloc.c b/platform/src/dlmalloc/malloc.c
+index 35003d1..bab1f4b 100644
+--- a/platform/src/dlmalloc/malloc.c
++++ b/platform/src/dlmalloc/malloc.c
+@@ -2261,16 +2261,29 @@ typedef unsigned int flag_t;           /* The type of various bit flag sets */
+ /* Head value for fenceposts */
+ #define FENCEPOST_HEAD      (INUSE_BITS|SIZE_T_SIZE)
+ 
++/* A thread freeing or querying a block can read its head before the
++   arena lock (FOOTERS). Its previous neighbour can change PINUSE meanwhile.
++   Only the neighbour updates this bit in a live block. Writers hold the
++   arena lock, so relaxed load/store suffices without a locked RMW. */
++#if USE_LOCKS && FOOTERS
++#define read_head(p)        __atomic_load_n(&(p)->head, __ATOMIC_RELAXED)
++#define write_head(p, h)    __atomic_store_n(&(p)->head, (h), __ATOMIC_RELAXED)
++#else
++#define read_head(p)        ((p)->head)
++#define write_head(p, h)    ((p)->head = (h))
++#endif
++#define set_pinuse(p)       write_head(p, read_head(p) | PINUSE_BIT)
++
+ /* extraction of fields from head words */
+ #define cinuse(p)           ((p)->head & CINUSE_BIT)
+ #define pinuse(p)           ((p)->head & PINUSE_BIT)
+ #define flag4inuse(p)       ((p)->head & FLAG4_BIT)
+-#define is_inuse(p)         (((p)->head & INUSE_BITS) != PINUSE_BIT)
+-#define is_mmapped(p)       (((p)->head & INUSE_BITS) == 0)
++#define is_inuse(p)         ((read_head(p) & INUSE_BITS) != PINUSE_BIT)
++#define is_mmapped(p)       ((read_head(p) & INUSE_BITS) == 0)
+ 
+-#define chunksize(p)        ((p)->head & ~(FLAG_BITS))
++#define chunksize(p)        (read_head(p) & ~(FLAG_BITS))
+ 
+-#define clear_pinuse(p)     ((p)->head &= ~PINUSE_BIT)
++#define clear_pinuse(p)     write_head(p, read_head(p) & ~PINUSE_BIT)
+ #define set_flag4(p)        ((p)->head |= FLAG4_BIT)
+ #define clear_flag4(p)      ((p)->head &= ~FLAG4_BIT)
+ 
+@@ -3059,12 +3072,12 @@ static size_t traverse_and_check(mstate m);
+ /* Set cinuse bit and pinuse bit of next chunk */
+ #define set_inuse(M,p,s)\
+   ((p)->head = (((p)->head & PINUSE_BIT)|s|CINUSE_BIT),\
+-  ((mchunkptr)(((char*)(p)) + (s)))->head |= PINUSE_BIT)
++  set_pinuse(chunk_plus_offset(p, s)))
+ 
+ /* Set cinuse and pinuse of this chunk and pinuse of next chunk */
+ #define set_inuse_and_pinuse(M,p,s)\
+   ((p)->head = (s|PINUSE_BIT|CINUSE_BIT),\
+-  ((mchunkptr)(((char*)(p)) + (s)))->head |= PINUSE_BIT)
++  set_pinuse(chunk_plus_offset(p, s)))
+ 
+ /* Set size, cinuse and pinuse bit of this chunk */
+ #define set_size_and_pinuse_of_inuse_chunk(M, p, s)\
+@@ -3082,12 +3095,12 @@ static size_t traverse_and_check(mstate m);
+ 
+ #define set_inuse(M,p,s)\
+   ((p)->head = (((p)->head & PINUSE_BIT)|s|CINUSE_BIT),\
+-  (((mchunkptr)(((char*)(p)) + (s)))->head |= PINUSE_BIT), \
++  (set_pinuse(chunk_plus_offset(p, s))), \
+   mark_inuse_foot(M,p,s))
+ 
+ #define set_inuse_and_pinuse(M,p,s)\
+   ((p)->head = (s|PINUSE_BIT|CINUSE_BIT),\
+-  (((mchunkptr)(((char*)(p)) + (s)))->head |= PINUSE_BIT),\
++  (set_pinuse(chunk_plus_offset(p, s))),\
+  mark_inuse_foot(M,p,s))
+ 
+ #define set_size_and_pinuse_of_inuse_chunk(M, p, s)\
 diff --git a/platform/src/dlmalloc/mspace.c b/platform/src/dlmalloc/mspace.c
-index 5692d26..6d110f1 100644
+index 5692d26..65b4bda 100644
 --- a/platform/src/dlmalloc/mspace.c
 +++ b/platform/src/dlmalloc/mspace.c
-@@ -10,6 +10,8 @@
+@@ -3,13 +3,15 @@
+  * Copyright (C) 2026 Mihawk
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  *
+- * Built as imported, like src/regex/: malloc.c is Doug Lea's file unchanged
++ * Built from Doug Lea's malloc.c with a chunk-header synchronization fix
+  * (SOURCE), configured here as mspaces only, with no sbrk, and with every
+  * segment it maps coming from src/heap.c.
+  */
  #include <errno.h>
  #include <stddef.h>
  
@@ -88,7 +227,7 @@ index 5692d26..6d110f1 100644
  void *ps5p_heap_map(size_t bytes);
  int ps5p_heap_unmap(void *address, size_t bytes);
  
-@@ -33,14 +35,38 @@ int ps5p_heap_unmap(void *address, size_t bytes);
+@@ -33,14 +35,55 @@ int ps5p_heap_unmap(void *address, size_t bytes);
   * are 32: its compilers emit 32-byte-aligned AVX stores into plain new
   * objects. */
  #define MALLOC_ALIGNMENT ((size_t)32)
@@ -115,7 +254,24 @@ index 5692d26..6d110f1 100644
  /* Direct memory's unit, so every size dlmalloc maps and unmaps is one the
   * kernel allocates as asked. */
  #define malloc_getpagesize ((size_t)0x10000)
++#define MALLOC_INSPECT_ALL 1
  #include "malloc.c"
++
++/* Called once before the range is published, so first arena creation on
++ * multiple threads cannot race the initialization of mparams.magic. */
++void
++ps5p_mspace_init(void)
++{
++   ensure_initialization();
++}
++
++/* Only for the internally held, non-mmapped chunks. Both chunk headers
++ * and the footer remain outside the released interior. */
++size_t
++ps5p_mspace_chunk(void *block)
++{
++   return chunksize(mem2chunk(block));
++}
 +
 +/* For src/heap.c's report and trim: what an arena holds in blocks it has
 + * handed out; and its free top and its segments with nothing in them given
@@ -133,10 +289,10 @@ index 5692d26..6d110f1 100644
 +}
 diff --git a/platform/src/dlmalloc/names.h b/platform/src/dlmalloc/names.h
 new file mode 100644
-index 0000000..c6b2936
+index 0000000..f9a8da1
 --- /dev/null
 +++ b/platform/src/dlmalloc/names.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,36 @@
 +/*
 + * PS5 Platform - the title heap's dlmalloc under names of its own.
 + * Copyright (C) 2026 Mihawk
@@ -159,6 +315,7 @@ index 0000000..c6b2936
 +#define mspace_free ps5p_dl_mspace_free
 +#define mspace_independent_calloc ps5p_dl_mspace_independent_calloc
 +#define mspace_independent_comalloc ps5p_dl_mspace_independent_comalloc
++#define mspace_inspect_all ps5p_dl_mspace_inspect_all
 +#define mspace_mallinfo ps5p_dl_mspace_mallinfo
 +#define mspace_malloc ps5p_dl_mspace_malloc
 +#define mspace_mallopt ps5p_dl_mspace_mallopt
@@ -200,9 +357,20 @@ index 6a00b23..6fcfc82 100644
  #define PATH_LIMIT 1024
  #define BATCH_LIMIT 64
 diff --git a/platform/src/heap.c b/platform/src/heap.c
-index 3a95d30..8163d2c 100644
+index 3a95d30..cb71f65 100644
 --- a/platform/src/heap.c
 +++ b/platform/src/heap.c
+@@ -7,8 +7,8 @@
+  * mspace.c). A segment is direct memory allocated for it and mapped at a
+  * fixed address in the range, first fit; when dlmalloc returns one, it is
+  * unmapped, the range is reserved again under it, and the direct memory is
+- * released. dlmalloc joins a segment to the one before it when the two are
+- * adjacent, so a return can span several of the segments recorded here.
++ * released. A gap keeps segments separate. Each segment has a list of
++ * direct allocations so a refill never changes ownership of its edges.
+  *
+  * The heap is several dlmalloc mspaces, its arenas, which map their
+  * segments from the one range. A thread allocates from the arena it was
 @@ -34,6 +34,7 @@
  #include <time.h>
  
@@ -211,7 +379,7 @@ index 3a95d30..8163d2c 100644
  typedef void *mspace;
  mspace create_mspace(size_t capacity, int locked);
  void *mspace_malloc(mspace space, size_t bytes);
-@@ -42,9 +43,20 @@ void *mspace_realloc(mspace space, void *pointer, size_t bytes);
+@@ -42,28 +43,75 @@ void *mspace_realloc(mspace space, void *pointer, size_t bytes);
  void *mspace_memalign(mspace space, size_t alignment, size_t bytes);
  size_t mspace_usable_size(const void *pointer);
  void mspace_free(mspace space, void *pointer);
@@ -220,6 +388,9 @@ index 3a95d30..8163d2c 100644
 -#define HEAP_MAX_SEGMENTS 1024
 +size_t ps5p_mspace_in_use(mspace space);
 +int ps5p_mspace_trim(mspace space);
++void ps5p_mspace_init(void);
++size_t ps5p_mspace_chunk(void *block);
++void mspace_inspect_all(mspace, void (*)(void *, void *, size_t, void *), void *);
 +
 +
 +/* Enough segments of the arenas' 2 MiB granularity (src/dlmalloc/mspace.c) to
@@ -235,7 +406,57 @@ index 3a95d30..8163d2c 100644
  #define HEAP_UNIT PS5P_DIRECT_UNIT
  #define HEAP_PROTECTION (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE)
  
-@@ -63,7 +75,7 @@ static unsigned long long libc_fallbacks;
++/* Stable indices, even when the segment array moves. A part always
++ * belongs to ONE direct allocation. Physically adjacent allocations
++ * must never be released together. Index zero terminates a chain.
++ * Keep one slot per possible segment out of the splitting budget. */
++#define HEAP_PARTS 32768u
++#define HEAP_HOLLOWS 8192u
++struct part {
++   int64_t start; /* -1 after successful physical release */
++   uint32_t units;
++   unsigned next;
++};
++static struct part parts[HEAP_PARTS + 1];
++static unsigned next_part = 1, spare, part_count;
++
++static unsigned
++new_part(struct part p)
++{
++   const unsigned i = spare ? spare : next_part++;
++   if (spare)
++      spare = parts[i].next;
++   parts[i] = p;
++   part_count++;
++   return i;
++}
++
++static void
++discard_part(unsigned i)
++{
++   parts[i].next = spare;
++   spare = i;
++   part_count--;
++}
++
+ struct heap_segment {
+-   size_t offset;
+-   size_t bytes;
+-   int64_t direct_start;
++   size_t offset, bytes;
++   unsigned first;
++   /* Retired segments are still in the placement index until every
++    * backing allocation is released and the VA is safely reserved. */
++   enum { ACTIVE, RETIRING, RESERVED, ABANDONED } state;
+ };
+ 
+-/* Sorted by offset. */
+ static struct heap_segment segments[HEAP_MAX_SEGMENTS];
+ static unsigned segment_count;
+-static size_t mapped_bytes, peak_bytes;
++static size_t mapped_bytes, peak_bytes, stranded_bytes;
+ static unsigned long long libc_fallbacks;
+-
  static uintptr_t range_base;
  static size_t range_bytes;
  
@@ -244,7 +465,192 @@ index 3a95d30..8163d2c 100644
  
  /* 0 none, 1 in progress, 2 ready, 3 refused. */
  static int range_state;
-@@ -99,16 +111,15 @@ heap_map_locked(size_t bytes)
+@@ -72,12 +120,35 @@ static int arena_states[HEAP_ARENAS];
+ static unsigned arena_next;
+ static pthread_key_t arena_key;
+ static pthread_once_t arena_key_once = PTHREAD_ONCE_INIT;
++/* Order: maintenance -> mspace -> segment. Never call into dlmalloc
++ * holding segment_lock. Normal malloc/free do not take maintenance. */
++static pthread_mutex_t maintenance = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_mutex_t segment_lock = PTHREAD_MUTEX_INITIALIZER;
++/* The thread that is hollowing, or 0: its requests for a new segment are
++ * refused. NOT a _Thread_local: on the console those go through
++ * __emutls_get_address, which allocates at a thread's first use, and this is
++ * read with an arena locked: the thread would wait for itself. */
++static uintptr_t hollowing;
++
++enum { UNTESTED, ENABLED, DISABLED };
++static int feature;
++static void
++disable_hollow(void)
++{
++   __atomic_store_n(&feature, DISABLED, __ATOMIC_RELEASE);
++}
++
++static void
++account_map(size_t bytes)
++{
++   mapped_bytes += bytes;
++   if (mapped_bytes > peak_bytes)
++      peak_bytes = mapped_bytes;
++}
+ 
+ static bool
+ reserve_range(void)
+ {
+-   /* The whole pool first; a console with less space free gets less. */
+    for (size_t bytes = PS5_HEAP_RANGE; bytes >= ((size_t)1 << 30); bytes /= 2) {
+       void *address = NULL;
+       if (ps5p_reserve_placed(bytes, PS5_HEAP_HINT, HEAP_UNIT, -1, &address) == 0) {
+@@ -89,88 +160,245 @@ reserve_range(void)
+    return false;
+ }
+ 
++/* A non-fixed hint with an exact result check, so that an unrelated
++ * mapping racing the munmap is never clobbered by a fixed reservation.
++ * If displaced, leave the affected span out of circulation permanently. */
++static void *extra_reservation;
++static size_t extra_bytes;
++
++static bool
++reserve_at(void *at, size_t bytes, int flags)
++{
++   void *p = at;
++   if (sceKernelReserveVirtualRange(&p, bytes, flags, PS5P_PAGE) != 0)
++      return false;
++   if (p == at)
++      return true;
++   if (sceKernelMunmap(p, bytes) != 0) {
++      extra_reservation = p;
++      extra_bytes = bytes;
++   }
++   return false;
++}
++
++static bool
++reserve_exact(void *at, size_t bytes)
++{
++   return reserve_at(at, bytes, 0);
++}
++
++/* A foreign allocation could land in the interval between munmap and
++ * a failed re-reservation. Publish the exclusion BEFORE unmapping so
++ * wrapped free/realloc can never mistake that allocation for ours. Only
++ * segment_lock's owner writes the bitmap. A valid live user pointer is
++ * never in a retiring segment or a held block. */
++static uint64_t excluded[PS5_HEAP_RANGE / HEAP_UNIT / 64];
++
++static void
++exclude_units(size_t first, size_t n, bool exclude)
++{
++   while (n) {
++      const size_t bit = first % 64;
++      const size_t count = n < 64 - bit ? n : 64 - bit;
++      const uint64_t mask = (UINT64_MAX >> (64 - count)) << bit;
++      uint64_t *word = &excluded[first / 64];
++      const uint64_t old = __atomic_load_n(word, __ATOMIC_RELAXED);
++      __atomic_store_n(word, exclude ? old | mask : old & ~mask, __ATOMIC_RELEASE);
++      n -= count;
++      first += count;
++   }
++}
++
++/* -1: still mapped, 0: no longer ours, 1: reserved at the same address. */
++static int
++detach(void *at, size_t bytes)
++{
++   if (extra_reservation)
++      return -1;
++   const size_t first = ((uintptr_t)at - range_base) / HEAP_UNIT;
++   exclude_units(first, bytes / HEAP_UNIT, true);
++   if (sceKernelMunmap(at, bytes) != 0) {
++      exclude_units(first, bytes / HEAP_UNIT, false);
++      return -1;
++   }
++   mapped_bytes -= bytes;
++   stranded_bytes += bytes;
++   /* Until the probe has shown that this console honours the hint, a segment
++    * goes back as it always has, with a fixed reservation: a hint that is not
++    * honoured would lose the addresses of every segment, also for a player
++    * who never switched hollowing on. */
++   const bool proven = __atomic_load_n(&feature, __ATOMIC_ACQUIRE) == ENABLED;
++   if (!reserve_at(at, bytes, proven ? 0 : PS5_KERNEL_MAP_FIXED))
++      return 0;
++   exclude_units(first, bytes / HEAP_UNIT, false);
++   return 1;
++}
++
++/* A failed fresh map can itself fail to unwind. Reserve this slot
++ * BEFORE allocating. Until it drains we won't risk a second orphan. */
++static struct {
++   int64_t start;
++   size_t bytes;
++   void *alias;
++} pending;
++
++static bool
++drain_pending(void)
++{
++   if (!pending.bytes)
++      return true;
++   if (pending.alias) {
++      if (sceKernelMunmap(pending.alias, pending.bytes) != 0)
++         return false;
++      pending.alias = NULL;
++      mapped_bytes -= pending.bytes;
++      stranded_bytes += pending.bytes;
++   }
++   if (sceKernelReleaseDirectMemory(pending.start, pending.bytes) != 0)
++      return false;
++   stranded_bytes -= pending.bytes;
++   pending.bytes = 0;
++   return true;
++}
++
++/* Native app only for the new operations: a failure must not be hidden
++ * by the normal title heap's ForApp fallback. */
++static bool
++native_alloc(size_t bytes, int64_t *start)
++{
++   const int64_t high = sceKernelGetDirectMemorySize();
++   return high > 0 && (uint64_t)high >= bytes &&
++      sceKernelAllocateDirectMemory(0, high, bytes, HEAP_UNIT,
++                                     PS5_KERNEL_DIRECT_TYPE_CPU, start) == 0;
++}
++
++static bool
++fresh_map(void *at, size_t bytes, bool native, int64_t *start)
++{
++   if (!drain_pending() ||
++       !(native ? native_alloc(bytes, start) : ps5p_allocate_direct(bytes, start) == 0))
++      return false;
++   void *actual = at;
++   const bool mapped = sceKernelMapDirectMemory(&actual, bytes, HEAP_PROTECTION,
++                                                 PS5_KERNEL_MAP_FIXED, *start, HEAP_UNIT) == 0;
++   if (mapped)
++      account_map(bytes);
++   if (mapped && actual == at)
++      return true;
++   pending.start = *start;
++   pending.bytes = bytes;
++   pending.alias = mapped ? actual : NULL;
++   if (!mapped)
++      stranded_bytes += bytes;
++   if (!drain_pending() || mapped)
++      disable_hollow();
++   return false;
++}
++
+ static void *
+ heap_map_locked(size_t bytes)
+ {
+-   bytes = ps5p_round_up(bytes, HEAP_UNIT);
+-   if (bytes == 0 || segment_count >= HEAP_MAX_SEGMENTS)
++   if (!bytes || bytes > range_bytes || segment_count == HEAP_MAX_SEGMENTS ||
++       part_count == HEAP_PARTS)
+       return (void *)-1;
+-
++   bytes = ps5p_round_up(bytes, HEAP_UNIT);
     unsigned slot = 0;
     size_t offset = 0;
     for (; slot < segment_count; slot++) {
@@ -256,33 +662,620 @@ index 3a95d30..8163d2c 100644
     }
     if (offset > range_bytes || range_bytes - offset < bytes)
        return (void *)-1;
- 
-    int64_t start = -1;
+-
+-   int64_t start = -1;
 -   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, HEAP_UNIT,
 -                                     PS5_KERNEL_DIRECT_TYPE_CPU, &start) != 0)
-+   if (ps5p_allocate_direct(bytes, &start) != 0)
-       return (void *)-1;
+-      return (void *)-1;
     void *const at = (void *)(range_base + offset);
-    void *mapped = at;
-@@ -273,6 +284,18 @@ ps5_heap_stats(struct ps5_heap_stats *stats)
-    for (unsigned i = 0; i < HEAP_ARENAS; i++)
-       stats->arenas += __atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2;
-    stats->libc_fallbacks = __atomic_load_n(&libc_fallbacks, __ATOMIC_RELAXED);
-+   stats->in_use_bytes = 0;
-+   for (unsigned i = 0; i < HEAP_ARENAS; i++)
-+      if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2)
-+         stats->in_use_bytes += ps5p_mspace_in_use(arenas[i]);
+-   void *mapped = at;
+-   if (sceKernelMapDirectMemory(&mapped, bytes, HEAP_PROTECTION, PS5_KERNEL_MAP_FIXED, start,
+-                                HEAP_UNIT) != 0 ||
+-       mapped != at) {
+-      sceKernelReleaseDirectMemory(start, bytes);
++   int64_t start;
++   if (!fresh_map(at, bytes, false, &start))
+       return (void *)-1;
+-   }
+-
++   const unsigned head = new_part((struct part){start, (uint32_t)(bytes / HEAP_UNIT), 0});
+    memmove(&segments[slot + 1], &segments[slot],
+            (segment_count - slot) * sizeof(segments[0]));
+-   segments[slot] = (struct heap_segment){.offset = offset, .bytes = bytes, .direct_start = start};
++   segments[slot] = (struct heap_segment){offset, bytes, head, ACTIVE};
+    segment_count++;
+-   mapped_bytes += bytes;
+-   if (mapped_bytes > peak_bytes)
+-      peak_bytes = mapped_bytes;
+    return at;
+ }
+ 
+ void *
+ ps5p_heap_map(size_t bytes)
+ {
++   if (__atomic_load_n(&hollowing, __ATOMIC_RELAXED) == (uintptr_t)pthread_self())
++      return (void *)-1;
+    pthread_mutex_lock(&segment_lock);
+    void *const at = heap_map_locked(bytes);
+    pthread_mutex_unlock(&segment_lock);
+    return at;
+ }
+ 
++/* Mark successes individually. Failed entries keep their direct start
++ * and can be retried without releasing any successful entry twice. */
++static size_t
++release_parts(unsigned first, unsigned end)
++{
++   size_t released = 0;
++   for (unsigned i = first; i != end; i = parts[i].next) {
++      struct part *p = &parts[i];
++      const size_t bytes = p->units * HEAP_UNIT;
++      if (p->start >= 0 && sceKernelReleaseDirectMemory(p->start, bytes) == 0) {
++         p->start = -1;
++         stranded_bytes -= bytes;
++         released += bytes;
++      }
++   }
++   return released;
++}
++
++/* Retiring is irrevocable. The allocator has surrendered this entire
++ * span. Never return a failure to dlmalloc after taking it away. */
++static bool
++retire(unsigned i)
++{
++   struct heap_segment *s = &segments[i];
++   if (s->state == RETIRING) {
++      void *at = (void *)(range_base + s->offset);
++      const int result = detach(at, s->bytes);
++      if (result < 0)
++         return false;
++      s->state = result ? RESERVED : ABANDONED;
++   }
++   release_parts(s->first, 0);
++   for (unsigned j = s->first; j; j = parts[j].next)
++      if (parts[j].start >= 0)
++         return false;
++   while (s->first) {
++      const unsigned j = s->first;
++      s->first = parts[j].next;
++      discard_part(j);
++   }
++   if (s->state == ABANDONED)
++      return false; /* permanent VA exclusion; no physical backing */
++   segment_count--;
++   memmove(s, s + 1, (segment_count - i) * sizeof(*s));
++   return true;
++}
++
+ static int
+ heap_unmap_locked(void *address, size_t bytes)
+ {
+-   if ((uintptr_t)address < range_base)
+-      return -1;
+    const size_t offset = (uintptr_t)address - range_base;
+-   unsigned first = 0;
+-   while (first < segment_count && segments[first].offset < offset)
+-      first++;
+-   if (first == segment_count || segments[first].offset != offset)
+-      return -1;
+-   /* The segments must tile the span exactly: dlmalloc returns whole
+-    * segments, joined or not, and treats a refusal as nothing returned. */
+-   unsigned last = first;
+-   size_t covered = 0;
+-   while (last < segment_count && covered < bytes &&
+-          segments[last].offset == offset + covered) {
+-      covered += segments[last].bytes;
+-      last++;
+-   }
+-   if (covered != bytes)
+-      return -1;
+-
+-   for (unsigned i = first; i < last; i++) {
+-      void *at = (void *)(range_base + segments[i].offset);
+-      sceKernelMunmap(at, segments[i].bytes);
+-      sceKernelReserveVirtualRange(&at, segments[i].bytes, PS5_KERNEL_MAP_FIXED, PS5P_PAGE);
+-      sceKernelReleaseDirectMemory(segments[i].direct_start, segments[i].bytes);
+-      mapped_bytes -= segments[i].bytes;
++   for (unsigned i = 0; i < segment_count; i++) {
++      struct heap_segment *s = &segments[i];
++      if (s->offset != offset)
++         continue;
++      /* The mandatory gap prevents joining. Partial top trims are still
++       * refused. A held chunk pins its segment, even after a failed refill. */
++      if (s->state != ACTIVE || s->bytes != bytes)
++         return -1;
++      s->state = RETIRING;
++      if (!retire(i))
++         disable_hollow();
++      return 0;
+    }
+-   memmove(&segments[first], &segments[last], (segment_count - last) * sizeof(segments[0]));
+-   segment_count -= last - first;
+-   return 0;
++   return -1;
+ }
+ 
+ int
+@@ -182,6 +410,321 @@ ps5p_heap_unmap(void *address, size_t bytes)
+    return result;
+ }
+ 
++/* Private probe, independent of dlmalloc and its range initialization.
++ * Track both the live VA intervals and the direct pieces even if cleanup
++ * itself fails. A rejected first partial release leaves ONE allocation
++ * to give back whole. Never touch an interval after a failed map. */
++static struct {
++   uintptr_t base;
++   int64_t original;
++   unsigned va, mapped, owned; /* bit i = unit i */
++   bool split;
++   int64_t middle;
++} probe;
++
++static bool
++clean_probe(void)
++{
++   /* Unmap the refilled three-piece span in one call, just like retire().
++    * If the middle was never reserved again, only unmap what we own. */
++   for (unsigned i = 0; i < 3;) {
++      if (!(probe.va & (1u << i))) {
++         i++;
++         continue;
++      }
++      const unsigned first = i;
++      while (i < 3 && (probe.va & (1u << i)))
++         i++;
++      void *at = (void *)(probe.base + first * HEAP_UNIT);
++      if (sceKernelMunmap(at, (i - first) * HEAP_UNIT) != 0)
++         return false;
++      for (unsigned j = first; j < i; j++) {
++         const unsigned bit = 1u << j;
++         probe.va &= ~bit;
++         if (probe.mapped & bit) {
++            mapped_bytes -= HEAP_UNIT;
++            stranded_bytes += HEAP_UNIT;
++            probe.mapped &= ~bit;
++         }
++      }
++   }
++   if (!probe.split && probe.owned) {
++      if (sceKernelReleaseDirectMemory(probe.original, 3 * HEAP_UNIT) != 0)
++         return false;
++      stranded_bytes -= 3 * HEAP_UNIT;
++      probe.owned = 0;
++   }
++   for (unsigned i = 0; i < 3; i++) {
++      if (!(probe.owned & (1u << i)))
++         continue;
++      const int64_t start = i == 1 ? probe.middle : probe.original + (int64_t)(i * HEAP_UNIT);
++      if (sceKernelReleaseDirectMemory(start, HEAP_UNIT) != 0)
++         return false;
++      stranded_bytes -= HEAP_UNIT;
++      probe.owned &= ~(1u << i);
++   }
++   return true;
++}
++
++static bool
++guards_ok(volatile unsigned char *p)
++{
++   for (size_t i = 0; i < HEAP_UNIT; i++)
++      if (p[i] != (unsigned char)(i ^ 0x37) ||
++          p[2 * HEAP_UNIT + i] != (unsigned char)(i ^ 0xba))
++         return false;
++   return true;
++}
++
++static bool
++test_middle(void)
++{
++   if (!native_alloc(3 * HEAP_UNIT, &probe.original))
++      return false;
++   probe.owned = 7;
++   stranded_bytes += 3 * HEAP_UNIT;
++   void *at = (void *)(PS5_HEAP_HINT + PS5_HEAP_RANGE);
++   if (sceKernelMapDirectMemory(&at, 3 * HEAP_UNIT, HEAP_PROTECTION, 0,
++                               probe.original, HEAP_UNIT) != 0)
++      return false;
++   probe.base = (uintptr_t)at;
++   probe.mapped = probe.va = 7;
++   stranded_bytes -= 3 * HEAP_UNIT;
++   account_map(3 * HEAP_UNIT);
++   if (!at || probe.base % HEAP_UNIT || !ps5p_outside_gpu_window(probe.base, 3 * HEAP_UNIT))
++      return false;
++   volatile unsigned char *p = at;
++   for (size_t i = 0; i < HEAP_UNIT; i++) {
++      p[i] = (unsigned char)(i ^ 0x37);
++      p[HEAP_UNIT + i] = 0x19;
++      p[2 * HEAP_UNIT + i] = (unsigned char)(i ^ 0xba);
++   }
++   void *middle = (void *)(probe.base + HEAP_UNIT);
++   if (sceKernelMunmap(middle, HEAP_UNIT) != 0)
++      return false;
++   probe.va = probe.mapped = 5;
++   mapped_bytes -= HEAP_UNIT;
++   stranded_bytes += HEAP_UNIT;
++   if (!reserve_exact(middle, HEAP_UNIT))
++      return false;
++   probe.va = 7;
++   if (sceKernelReleaseDirectMemory(probe.original + (int64_t)HEAP_UNIT, HEAP_UNIT) != 0)
++      return false;
++   probe.owned = 5;
++   probe.split = true;
++   stranded_bytes -= HEAP_UNIT;
++   if (!guards_ok(p) || !fresh_map(middle, HEAP_UNIT, true, &probe.middle))
++      return false;
++   probe.owned = probe.mapped = 7;
++   for (size_t i = 0; i < HEAP_UNIT; i++)
++      p[HEAP_UNIT + i] = (unsigned char)(i ^ 0x6c);
++   for (size_t i = 0; i < HEAP_UNIT; i++)
++      if (p[HEAP_UNIT + i] != (unsigned char)(i ^ 0x6c))
++         return false;
++   return guards_ok(p);
++}
++
++bool
++ps5_heap_hollow_test(void)
++{
++   pthread_mutex_lock(&maintenance);
++   pthread_mutex_lock(&segment_lock);
++   if (__atomic_load_n(&feature, __ATOMIC_ACQUIRE) == UNTESTED) {
++      const bool ok = test_middle();
++      const bool clean = clean_probe();
++      __atomic_store_n(&feature, ok && clean ? ENABLED : DISABLED, __ATOMIC_RELEASE);
++   }
++   const bool enabled = __atomic_load_n(&feature, __ATOMIC_ACQUIRE) == ENABLED;
++   pthread_mutex_unlock(&segment_lock);
++   pthread_mutex_unlock(&maintenance);
++   return enabled;
++}
++
++struct held_block {
++   void *block;
++   unsigned first, end;
++   uint32_t units, chunk;
++   bool quarantined;
++};
++
++static struct held_block held[HEAP_HOLLOWS];
++static unsigned held_count, quarantined_count;
++static size_t held_bytes, hollow_bytes, quarantined_bytes;
++
++/* Only split mapped parts, never a previously hollow range. Both cut
++ * points lie strictly inside the segment (the chunk has a header and a
++ * footer). At most two new slots are needed, checked before munmap. */
++static unsigned
++cut(unsigned i, size_t skip)
++{
++   while (skip >= parts[i].units) {
++      skip -= parts[i].units;
++      i = parts[i].next;
++   }
++   if (!skip)
++      return i;
++   struct part *p = &parts[i];
++   const struct part tail = {
++      p->start + (int64_t)(skip * HEAP_UNIT), p->units - (uint32_t)skip, p->next
++   };
++   p->next = new_part(tail);
++   p->units = (uint32_t)skip;
++   return p->next;
++}
++
++static void
++quarantine(struct held_block *h)
++{
++   h->quarantined = true;
++   quarantined_count++;
++   quarantined_bytes += h->chunk;
++   disable_hollow();
++}
++
++/* False only when the entire block is still writable and can be freed.
++ * Once unmapped we own it until a complete refill or process exit. */
++static bool
++take_interior(struct held_block *h)
++{
++   const uintptr_t addr = ps5p_round_up((uintptr_t)h->block, HEAP_UNIT);
++   const size_t offset = addr - range_base;
++   const size_t bytes = h->units * HEAP_UNIT;
++   if (__atomic_load_n(&feature, __ATOMIC_ACQUIRE) != ENABLED ||
++       part_count + 2 > HEAP_PARTS - HEAP_MAX_SEGMENTS + segment_count)
++      return false;
++
++   unsigned slot = 0;
++   while (slot < segment_count && segments[slot].offset + segments[slot].bytes <= offset)
++      slot++;
++   if (slot == segment_count)
++      return false;
++   const struct heap_segment *s = &segments[slot];
++   if (s->state != ACTIVE || s->offset >= offset || s->offset + s->bytes <= offset + bytes)
++      return false;
++   const int reserved = detach((void *)addr, bytes);
++   if (reserved < 0) {
++      disable_hollow();
++      return false;
++   }
++   h->first = cut(s->first, (offset - s->offset) / HEAP_UNIT);
++   h->end = cut(h->first, h->units);
++   const size_t released = release_parts(h->first, h->end);
++   hollow_bytes += released;
++   if (!reserved || released != bytes) {
++      /* A failed reservation may have lost the address. A partial release
++       * may still own some backing. Neither is safe to put back in use. */
++      quarantine(h);
++   } else {
++      /* All old ownership boundaries within the hole are now obsolete.
++       * One new direct allocation will replace the entire interior. */
++      struct part *p = &parts[h->first];
++      while (p->next != h->end) {
++         const unsigned j = p->next;
++         p->next = parts[j].next;
++         discard_part(j);
++      }
++      p->units = h->units;
++   }
++   return true;
++}
++
++size_t
++ps5_heap_hollow(void)
++{
++   pthread_mutex_lock(&maintenance);
++   const size_t before = hollow_bytes;
++   if (held_count || __atomic_load_n(&feature, __ATOMIC_ACQUIRE) != ENABLED)
++      goto done;
++   __atomic_store_n(&hollowing, (uintptr_t)pthread_self(), __ATOMIC_RELAXED);
++   for (unsigned i = 0; i < HEAP_ARENAS; i++) {
++      if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) != 2)
++         continue;
++      for (size_t want = (size_t)2 << 20; want >= 2 * HEAP_UNIT; want -= HEAP_UNIT / 2) {
++         while (held_count < HEAP_HOLLOWS) {
++            void *block = mspace_malloc(arenas[i], want);
++            if (!block)
++               break;
++            /* Only whole units strictly inside the requested payload. */
++            const uintptr_t begin = ps5p_round_up((uintptr_t)block, HEAP_UNIT);
++            const size_t bytes = ((uintptr_t)block + want - begin) / HEAP_UNIT * HEAP_UNIT;
++            struct held_block h = {
++               .block = block, .units = (uint32_t)(bytes / HEAP_UNIT),
++               .chunk = (uint32_t)ps5p_mspace_chunk(block)
++            };
++            pthread_mutex_lock(&segment_lock);
++            const bool taken = take_interior(&h);
++            pthread_mutex_unlock(&segment_lock);
++            if (!taken) {
++               mspace_free(arenas[i], block);
++               goto done;
++            }
++            held[held_count++] = h;
++            held_bytes += h.chunk;
++            if (h.quarantined)
++               goto done;
++         }
++         if (held_count == HEAP_HOLLOWS)
++            goto done;
++      }
++   }
++done:
++   __atomic_store_n(&hollowing, 0, __ATOMIC_RELAXED);
++   const size_t released = hollow_bytes - before;
++   pthread_mutex_unlock(&maintenance);
++   return released;
++}
++
++void
++ps5_heap_refill(void)
++{
++   pthread_mutex_lock(&maintenance);
++   unsigned keep = 0;
++   for (unsigned i = 0; i < held_count; i++) {
++      struct held_block *h = &held[i];
++      if (!h->quarantined) {
++         void *const at = (void *)ps5p_round_up((uintptr_t)h->block, HEAP_UNIT);
++         const size_t bytes = h->units * HEAP_UNIT;
++         int64_t start;
++         pthread_mutex_lock(&segment_lock);
++         const bool ok = fresh_map(at, bytes, true, &start);
++         if (ok)
++            parts[h->first].start = start;
++         pthread_mutex_unlock(&segment_lock);
++         if (ok) {
++            hollow_bytes -= bytes;
++            held_bytes -= h->chunk;
++            mspace_free(NULL, h->block); /* FOOTERS identifies its arena */
++            continue;
++         }
++         quarantine(h);
++      }
++      held[keep++] = *h;
++   }
++   held_count = keep;
++   pthread_mutex_unlock(&maintenance);
++}
++
++/* Retry physical cleanup only. No quarantined address is reused, even
++ * after the kernel starts accepting requests again. */
++static void
++retry_cleanup(void)
++{
++   pthread_mutex_lock(&maintenance);
++   pthread_mutex_lock(&segment_lock);
++   clean_probe();
++   drain_pending();
++   if (extra_reservation && sceKernelMunmap(extra_reservation, extra_bytes) == 0)
++      extra_reservation = NULL;
++   for (unsigned i = 0; i < held_count; i++)
++      if (held[i].quarantined)
++         hollow_bytes += release_parts(held[i].first, held[i].end);
++   for (unsigned i = segment_count; i-- > 0;)
++      if (segments[i].state != ACTIVE && segments[i].first)
++         retire(i);
++   pthread_mutex_unlock(&segment_lock);
++   pthread_mutex_unlock(&maintenance);
++}
++
+ /* Once, by whichever thread asks first; the others wait for it. */
+ static bool
+ once(int *state, bool (*make)(void *), void *context)
+@@ -203,6 +746,7 @@ static bool
+ make_range(void *unused)
+ {
+    (void)unused;
++   ps5p_mspace_init();
+    return reserve_range();
+ }
+ 
+@@ -244,37 +788,120 @@ title_heap(void)
+    return space || slot == 1 ? space : arena(0);
+ }
+ 
+-/* A block's own arena frees and resizes it, whichever is named (FOOTERS). */
+-static mspace
+-any_arena(void)
+-{
+-   return arenas[0];
+-}
+-
+ bool
+ ps5_heap_owns(const void *pointer)
+ {
+    if (__atomic_load_n(&range_state, __ATOMIC_ACQUIRE) != 2)
+       return false;
+-   return (uintptr_t)pointer - range_base < range_bytes;
++   const size_t offset = (uintptr_t)pointer - range_base;
++   if (offset >= range_bytes)
++      return false;
++   const size_t unit = offset / HEAP_UNIT;
++   const uint64_t word = __atomic_load_n(&excluded[unit / 64], __ATOMIC_ACQUIRE);
++   return !(word & (UINT64_C(1) << (unit % 64)));
+ }
+ 
+ void
+ ps5_heap_stats(struct ps5_heap_stats *stats)
+ {
++   pthread_mutex_lock(&maintenance);
+    const bool ready = __atomic_load_n(&range_state, __ATOMIC_ACQUIRE) == 2;
+    stats->range_base = ready ? range_base : 0;
+    stats->range_bytes = ready ? range_bytes : 0;
+-   /* Read without the segment lock: a report, not a decision. */
++   pthread_mutex_lock(&segment_lock);
+    stats->mapped_bytes = mapped_bytes;
+    stats->peak_bytes = peak_bytes;
+    stats->segments = segment_count;
++   stats->stranded_bytes = stranded_bytes;
++   stats->hollow_enabled = __atomic_load_n(&feature, __ATOMIC_ACQUIRE) == ENABLED;
++   pthread_mutex_unlock(&segment_lock);
++   stats->hollow_bytes = hollow_bytes;
++   stats->hollow_blocks = held_count;
++   stats->quarantined_bytes = quarantined_bytes;
++   stats->quarantined_blocks = quarantined_count;
++   stats->libc_fallbacks = __atomic_load_n(&libc_fallbacks, __ATOMIC_RELAXED);
+    stats->arenas = 0;
++   size_t used = 0;
++   for (unsigned i = 0; i < HEAP_ARENAS; i++) {
++      if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2) {
++         stats->arenas++;
++         used += ps5p_mspace_in_use(arenas[i]);
++      }
++   }
++   stats->in_use_bytes = used >= held_bytes ? used - held_bytes : 0;
++   pthread_mutex_unlock(&maintenance);
++}
++
++static void
++inspect(void *start, void *end, size_t used, void *arg)
++{
++   if (used)
++      return;
++   struct ps5_heap_arena_report *a = arg;
++   const size_t n = (uintptr_t)end - (uintptr_t)start;
++   const unsigned bin = n < 256 ? 0 : n < 4096 ? 1 : n < 65536 ? 2 : n < 524288 ? 3 : 4;
++   a->free_bytes += n;
++   a->bins[bin] += n;
++   const uintptr_t lo = ps5p_round_up((uintptr_t)start, HEAP_UNIT);
++   const uintptr_t hi = (uintptr_t)end & ~(HEAP_UNIT - 1);
++   if (hi > lo)
++      a->whole_unit_bytes += hi - lo;
++}
++
++static uint64_t
++time_ns(void)
++{
++   struct timespec t;
++   if (clock_gettime(CLOCK_MONOTONIC, &t) != 0)
++      return 0;
++   return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
++}
++
++void
++ps5_heap_report(struct ps5_heap_report *out)
++{
++   *out = (struct ps5_heap_report){0};
++   const uint64_t start = time_ns();
++   for (unsigned i = 0; i < HEAP_ARENAS; i++) {
++      if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) != 2)
++         continue;
++      struct ps5_heap_arena_report a = {.index = i};
++      const uint64_t t0 = time_ns();
++      mspace_inspect_all(arenas[i], inspect, &a);
++      const uint64_t t1 = time_ns();
++      if (t0 && t1 >= t0 && t1 - t0 > out->slowest_arena_ns)
++         out->slowest_arena_ns = t1 - t0;
++      out->arena_count++;
++      out->free_bytes += a.free_bytes;
++      out->whole_unit_bytes += a.whole_unit_bytes;
++      for (unsigned j = 0; j < PS5_HEAP_BINS; j++)
++         out->bins[j] += a.bins[j];
++      unsigned j = 0;
++      while (j < out->top_count && out->top[j].free_bytes >= a.free_bytes)
++         j++;
++      if (j < PS5_HEAP_TOP) {
++         if (out->top_count < PS5_HEAP_TOP)
++            out->top_count++;
++         for (unsigned k = out->top_count - 1; k > j; k--)
++            out->top[k] = out->top[k - 1];
++         out->top[j] = a;
++      }
++   }
++   const uint64_t end = time_ns();
++   if (start && end >= start)
++      out->elapsed_ns = end - start;
 +}
 +
 +void
 +ps5_heap_trim(void)
 +{
-+   for (unsigned i = 0; i < HEAP_ARENAS; i++)
++   retry_cleanup();
+    for (unsigned i = 0; i < HEAP_ARENAS; i++)
+-      stats->arenas += __atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2;
+-   stats->libc_fallbacks = __atomic_load_n(&libc_fallbacks, __ATOMIC_RELAXED);
 +      if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2)
 +         ps5p_mspace_trim(arenas[i]);
  }
  
++
  void
+ ps5p_heap_count_fallback(void)
+ {
+@@ -307,14 +934,14 @@ ps5_heap_memalign(size_t alignment, size_t bytes)
+ void *
+ ps5_heap_realloc(void *pointer, size_t bytes)
+ {
+-   return pointer ? mspace_realloc(any_arena(), pointer, bytes) : ps5_heap_malloc(bytes);
++   return pointer ? mspace_realloc(NULL, pointer, bytes) : ps5_heap_malloc(bytes);
+ }
+ 
+ void
+ ps5_heap_free(void *pointer)
+ {
+    if (pointer)
+-      mspace_free(any_arena(), pointer);
++      mspace_free(NULL, pointer);
+ }
+ 
+ size_t
 diff --git a/platform/src/heap_wrap.c b/platform/src/heap_wrap.c
 index c767db6..55af769 100644
 --- a/platform/src/heap_wrap.c
@@ -404,10 +1397,10 @@ index c767db6..55af769 100644
  
  void *
 diff --git a/platform/src/placement.c b/platform/src/placement.c
-index 3c94ec3..32375b7 100644
+index 3c94ec3..beeffeb 100644
 --- a/platform/src/placement.c
 +++ b/platform/src/placement.c
-@@ -19,6 +19,24 @@
+@@ -19,6 +19,27 @@
  /* Nothing is placed in the first 16 MiB of the address space. */
  #define PS5P_LOWEST ((uintptr_t)0x1000000ull)
  
@@ -419,11 +1412,14 @@ index 3c94ec3..32375b7 100644
 +int
 +ps5p_allocate_direct(size_t bytes, int64_t *start)
 +{
-+   const int32_t result = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, PS5P_DIRECT_UNIT,
++   const int64_t high = sceKernelGetDirectMemorySize();
++   if (high <= 0 || (uint64_t)high < bytes)
++      return -1;
++   const int32_t result = sceKernelAllocateDirectMemory(0, high, bytes, PS5P_DIRECT_UNIT,
 +                                                        PS5_KERNEL_DIRECT_TYPE_CPU, start);
 +   if (result == 0 || !sceKernelAllocateDirectMemoryForApp)
 +      return result;
-+   if (sceKernelAllocateDirectMemoryForApp(0, sceKernelGetDirectMemorySize(), bytes, PS5P_DIRECT_UNIT,
++   if (sceKernelAllocateDirectMemoryForApp(0, high, bytes, PS5P_DIRECT_UNIT,
 +                                           PS5_KERNEL_DIRECT_TYPE_CPU, start) == 0)
 +      return 0;
 +   return result;
@@ -551,11 +1547,140 @@ index a18cba3..b68ca70 100644
        return false;
     }
 diff --git a/platform/tests/host_kernel.c b/platform/tests/host_kernel.c
-index 1a64d88..28f67af 100644
+index 1a64d88..820e28d 100644
 --- a/platform/tests/host_kernel.c
 +++ b/platform/tests/host_kernel.c
-@@ -94,11 +94,20 @@ sceKernelGetDirectMemorySize(void)
-    return DIRECT_BYTES;
+@@ -6,8 +6,8 @@
+  * Direct memory is a sparse memfd; its allocations come from a first-fit list
+  * of 64 KiB units. The console behaviour the library depends on is modelled as
+  * measured (docs/PROBE.md): execute asked for at map time is refused, and a
+- * mapping asked for with no address lands in the GPU window. Any call can be
+- * made to fail on its nth use (host_fail), which is how the tests check that
++ * mapping asked for with no address lands in the GPU window. Heap calls can
++ * fail on their nth use (host_fail), which is how the tests check that
+  * every failure unwinds. getdents returns the console's FreeBSD records,
+  * converted from Linux's.
+  */
+@@ -37,10 +37,19 @@
+ 
+ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+ static int memory_fd = -1;
+-static unsigned char *used; /* one byte per unit */
++/* An owner number identifies one allocation, not its first unit: a released
++ * prefix could have been handed out again while the suffix is still live.
++ * Zero means free. A range may never straddle two allocations, even when
++ * both are backed and adjacent. All host state below is protected by lock. */
++static uint32_t used[UNITS];
++static uint32_t live[UNITS + 1];
++static uint32_t next_owner = 1;
++static uint8_t pattern[UNIT];
+ static long long allocations;
+-static int fail_call = HOST_CALL_NONE;
+-static int fail_countdown;
++static size_t direct_bytes;
++static unsigned long long invalid_operations;
++static int countdown[HOST_CALL_COUNT];
++static unsigned long long calls[HOST_CALL_COUNT], failures[HOST_CALL_COUNT];
+ 
+ static void
+ setup(void)
+@@ -50,35 +59,78 @@ setup(void)
+    memory_fd = memfd_create("ps5-direct", 0);
+    if (memory_fd < 0 || ftruncate(memory_fd, DIRECT_BYTES) != 0)
+       abort();
+-   used = calloc((size_t)UNITS, 1);
+-   if (!used)
+-      abort();
++   /* The console does not promise zeroed memory. */
++   memset(pattern, 0xa5, sizeof(pattern));
+ }
+ 
+ void
+ host_fail(int call, int nth)
+ {
+    pthread_mutex_lock(&lock);
+-   fail_call = call;
+-   fail_countdown = nth;
++   if (call == HOST_CALL_NONE)
++      memset(countdown, 0, sizeof(countdown));
++   else
++      countdown[call] = nth;
+    pthread_mutex_unlock(&lock);
+ }
+ 
++static bool
++fault_locked(int call)
++{
++   calls[call]++;
++   if (countdown[call] == 0 || (countdown[call] > 0 && --countdown[call] != 0))
++      return false;
++   failures[call]++;
++   return true;
++}
++
+ static bool
+ failing(int call)
+ {
+-   bool fail = false;
+    pthread_mutex_lock(&lock);
+-   if (fail_call == call && fail_countdown < 0) {
+-      fail = true;
+-   } else if (fail_call == call && --fail_countdown == 0) {
+-      fail = true;
+-      fail_call = HOST_CALL_NONE;
+-   }
++   bool fail = fault_locked(call);
++   if (call == HOST_CALL_ALLOCATE_PLAIN || call == HOST_CALL_ALLOCATE_FOR_APP)
++      fail |= fault_locked(HOST_CALL_ALLOCATE);
+    pthread_mutex_unlock(&lock);
+    return fail;
+ }
+ 
++unsigned long long
++host_calls(int call)
++{
++   pthread_mutex_lock(&lock);
++   const unsigned long long count = calls[call];
++   pthread_mutex_unlock(&lock);
++   return count;
++}
++
++unsigned long long
++host_failures(int call)
++{
++   pthread_mutex_lock(&lock);
++   const unsigned long long count = failures[call];
++   pthread_mutex_unlock(&lock);
++   return count;
++}
++
++unsigned long long
++host_invalid_operations(void)
++{
++   pthread_mutex_lock(&lock);
++   const unsigned long long count = invalid_operations;
++   pthread_mutex_unlock(&lock);
++   return count;
++}
++
++size_t
++host_direct_bytes(void)
++{
++   pthread_mutex_lock(&lock);
++   const size_t bytes = direct_bytes;
++   pthread_mutex_unlock(&lock);
++   return bytes;
++}
++
+ long long
+ host_direct_allocations(void)
+ {
+@@ -91,55 +143,127 @@ host_direct_allocations(void)
+ int64_t
+ sceKernelGetDirectMemorySize(void)
+ {
+-   return DIRECT_BYTES;
++   return failing(HOST_CALL_SIZE) ? -1 : DIRECT_BYTES;
  }
  
 -int32_t
@@ -565,7 +1690,12 @@ index 1a64d88..28f67af 100644
 +
 +void
 +host_payload_mode(bool on)
-+{
+ {
+-   (void)memory_type;
+-   if (failing(HOST_CALL_ALLOCATE))
+-      return FAILED;
+-   if (length == 0 || length % UNIT != 0 || alignment % UNIT != 0 || search_end <= search_start)
+-      return (int32_t)0x80020016;
 +   pthread_mutex_lock(&lock);
 +   payload_mode = on;
 +   pthread_mutex_unlock(&lock);
@@ -574,21 +1704,73 @@ index 1a64d88..28f67af 100644
 +static int32_t
 +allocate_direct(int64_t search_start, int64_t search_end, size_t length, size_t alignment,
 +                int64_t *physical_start)
- {
--   (void)memory_type;
-    if (failing(HOST_CALL_ALLOCATE))
-       return FAILED;
-    if (length == 0 || length % UNIT != 0 || alignment % UNIT != 0 || search_end <= search_start)
-@@ -130,6 +139,28 @@ sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t l
-    return (int32_t)0x8002000c;
- }
- 
++{
++   if (!physical_start || length == 0 || length > DIRECT_BYTES || length % UNIT != 0 ||
++       alignment > DIRECT_BYTES || alignment % UNIT != 0 || search_start < 0 ||
++       search_end > DIRECT_BYTES || search_end <= search_start)
++      return REFUSED;
+    pthread_mutex_lock(&lock);
+    setup();
+    const int64_t units = (int64_t)length / UNIT;
+    const int64_t step = alignment ? (int64_t)alignment / UNIT : 1;
+-   for (int64_t first = search_start / UNIT; first + units <= search_end / UNIT; first += step) {
++   const int64_t lo = (search_start + UNIT - 1) / UNIT;
++   int64_t first = (lo + step - 1) / step * step;
++   while (first + units <= search_end / UNIT) {
+       int64_t run = 0;
+       while (run < units && !used[first + run])
+          run++;
+-      if (run == units) {
+-         memset(used + first, 1, (size_t)units);
+-         allocations++;
+-         pthread_mutex_unlock(&lock);
+-         /* Nothing promises the memory is clear (the console hands released
+-          * memory out as it was): a pattern, so code that assumes zero shows. */
+-         static uint8_t pattern[UNIT];
+-         memset(pattern, 0xa5, sizeof(pattern));
+-         for (int64_t unit = 0; unit < units; unit++)
+-            if (pwrite(memory_fd, pattern, sizeof(pattern), (first + unit) * UNIT) != (ssize_t)sizeof(pattern))
+-               return FAILED;
+-         *physical_start = first * UNIT;
+-         return 0;
++      if (run != units) {
++         /* No candidate before the next occupied unit can fit. */
++         first = (first + run + step) / step * step;
++         continue;
++      }
++
++      /* Publish ownership only after every write succeeds. */
++      for (int64_t unit = 0; unit < units; unit++) {
++         if (pwrite(memory_fd, pattern, sizeof(pattern), (first + unit) * UNIT) != (ssize_t)sizeof(pattern)) {
++            pthread_mutex_unlock(&lock);
++            return FAILED;
++         }
+       }
++      /* There must be an unused owner because a free run was found. */
++      while (live[next_owner])
++         next_owner = next_owner == UNITS ? 1 : next_owner + 1;
++      live[next_owner] = (uint32_t)units;
++      for (int64_t unit = 0; unit < units; unit++)
++         used[first + unit] = next_owner;
++      allocations++;
++      direct_bytes += length;
++      pthread_mutex_unlock(&lock);
++      *physical_start = first * UNIT;
++      return 0;
+    }
+    pthread_mutex_unlock(&lock);
+-   return (int32_t)0x8002000c;
++   return FAILED;
++}
++
 +/* A payload has no direct memory budget of its own: the plain call is refused. */
 +int32_t
 +sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t length,
 +                              size_t alignment, int memory_type, int64_t *physical_start)
 +{
 +   (void)memory_type;
++   if (failing(HOST_CALL_ALLOCATE_PLAIN))
++      return FAILED;
 +   pthread_mutex_lock(&lock);
 +   const bool payload = payload_mode;
 +   pthread_mutex_unlock(&lock);
@@ -602,25 +1784,620 @@ index 1a64d88..28f67af 100644
 +                                    size_t alignment, int memory_type, int64_t *physical_start)
 +{
 +   (void)memory_type;
++   if (failing(HOST_CALL_ALLOCATE_FOR_APP))
++      return FAILED;
 +   return allocate_direct(search_start, search_end, length, alignment, physical_start);
 +}
 +
++static bool
++owned_locked(int64_t start, size_t length)
++{
++   if (start < 0 || start >= DIRECT_BYTES || start % UNIT != 0 || length == 0 ||
++       length > (size_t)(DIRECT_BYTES - start) || length % UNIT != 0)
++      return false;
++   const size_t first = (size_t)start / UNIT;
++   const uint32_t owner = used[first];
++   if (!owner)
++      return false;
++   for (size_t i = 1; i < length / UNIT; i++)
++      if (used[first + i] != owner)
++         return false;
++   return true;
+ }
+ 
  int32_t
  sceKernelReleaseDirectMemory(int64_t start, size_t length)
  {
++   if (failing(HOST_CALL_RELEASE))
++      return FAILED;
+    pthread_mutex_lock(&lock);
+-   setup();
+-   memset(used + start / UNIT, 0, length / (size_t)UNIT);
+-   allocations--;
++   if (!owned_locked(start, length)) {
++      invalid_operations++;
++      pthread_mutex_unlock(&lock);
++      return REFUSED;
++   }
++   const size_t first = (size_t)start / UNIT;
++   const uint32_t owner = used[first];
++   live[owner] -= (uint32_t)(length / UNIT);
++   if (!live[owner])
++      allocations--;
++   memset(used + first, 0, length / UNIT * sizeof(*used));
++   direct_bytes -= length;
+    pthread_mutex_unlock(&lock);
+-   /* The pages keep what they held: the console gives released direct memory
+-    * out again as it was (docs/PROBE.md). */
+    return 0;
+ }
+ 
+@@ -148,6 +272,8 @@ sceKernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end, siz
+                                    int64_t *physical_start, size_t *available)
+ {
+    (void)alignment;
++   if (search_start < 0 || search_end > DIRECT_BYTES || search_end <= search_start)
++      return REFUSED;
+    pthread_mutex_lock(&lock);
+    setup();
+    int64_t best = 0, best_start = -1;
+@@ -224,14 +350,24 @@ sceKernelMapDirectMemory(void **address, size_t length, int protection, int flag
+       return FAILED;
+    if (protection & PS5_KERNEL_PROT_CPU_EXEC)
+       return REFUSED;
+-   setup();
++   if (!address)
++      return REFUSED;
+    void *const hint = *address ? *address : unhinted(length);
+    const int placement = (flags & PS5_KERNEL_MAP_FIXED) ? MAP_FIXED
+                          : *address                     ? 0
+                                                         : MAP_FIXED_NOREPLACE;
++   pthread_mutex_lock(&lock);
++   if (!owned_locked(direct_start, length) || alignment % PS5_KERNEL_PAGE_SIZE ||
++       ((flags & PS5_KERNEL_MAP_FIXED) &&
++        (!*address || (uintptr_t)*address % (alignment ? alignment : PS5_KERNEL_PAGE_SIZE)))) {
++      invalid_operations++;
++      pthread_mutex_unlock(&lock);
++      return REFUSED;
++   }
+    void *const mapped = aligned_mmap(hint, length, posix_protection(protection),
+                                      MAP_SHARED | placement, memory_fd, (off_t)direct_start,
+                                      alignment < 0x4000 ? 0x4000 : alignment);
++   pthread_mutex_unlock(&lock);
+    if (mapped == MAP_FAILED)
+       return FAILED;
+    *address = mapped;
+@@ -251,6 +387,10 @@ sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t al
+ {
+    if (failing(HOST_CALL_RESERVE))
+       return FAILED;
++   if (!address || !length || length % PS5_KERNEL_PAGE_SIZE || alignment % PS5_KERNEL_PAGE_SIZE ||
++       ((flags & PS5_KERNEL_MAP_FIXED) &&
++        (!*address || (uintptr_t)*address % (alignment ? alignment : PS5_KERNEL_PAGE_SIZE))))
++      return REFUSED;
+    void *const hint = *address ? *address : unhinted(length);
+    const int placement = (flags & PS5_KERNEL_MAP_FIXED) ? MAP_FIXED
+                          : *address                     ? 0
+@@ -267,6 +407,10 @@ sceKernelReserveVirtualRange(void **address, size_t length, int flags, size_t al
+ int32_t
+ sceKernelMunmap(void *address, size_t length)
+ {
++   if (failing(HOST_CALL_UNMAP))
++      return FAILED;
++   if (!address || !length || length % PS5_KERNEL_PAGE_SIZE || (uintptr_t)address % PS5_KERNEL_PAGE_SIZE)
++      return REFUSED;
+    return munmap(address, length) == 0 ? 0 : FAILED;
+ }
+ 
 diff --git a/platform/tests/host_kernel.h b/platform/tests/host_kernel.h
-index e7041e9..4e0df83 100644
+index e7041e9..2fe16af 100644
 --- a/platform/tests/host_kernel.h
 +++ b/platform/tests/host_kernel.h
-@@ -19,6 +19,8 @@ enum {
- /* The nth next call of that kind fails; with nth -1, every call fails until
-  * host_fail(HOST_CALL_NONE, 0). */
+@@ -7,20 +7,33 @@
+ #define PS5PLATFORM_HOST_KERNEL_H
+ 
+ #include <stdbool.h>
++#include <stddef.h>
+ 
+ enum {
+    HOST_CALL_NONE,
+-   HOST_CALL_ALLOCATE,
++   HOST_CALL_ALLOCATE, /* either direct-memory entry point */
+    HOST_CALL_MAP,
+    HOST_CALL_PROTECT,
+    HOST_CALL_RESERVE,
++   HOST_CALL_UNMAP,
++   HOST_CALL_RELEASE,
++   HOST_CALL_SIZE,
++   HOST_CALL_ALLOCATE_PLAIN,
++   HOST_CALL_ALLOCATE_FOR_APP,
++   HOST_CALL_COUNT,
+ };
+ 
+-/* The nth next call of that kind fails; with nth -1, every call fails until
+- * host_fail(HOST_CALL_NONE, 0). */
++/* Arm independently: nth > 0 fails once, -1 always, 0 disarms this kind.
++ * host_fail(HOST_CALL_NONE, 0) clears all faults. Counters are cumulative. */
  void host_fail(int call, int nth);
+-/* Direct-memory allocations outstanding. */
++unsigned long long host_calls(int call);
++unsigned long long host_failures(int call); /* injected faults only */
++unsigned long long host_invalid_operations(void); /* bad direct maps/releases */
 +/* In payload mode the plain direct-memory allocation is refused (a payload has no budget of its own); the ForApp one still works. */
 +void host_payload_mode(bool on);
- /* Direct-memory allocations outstanding. */
++/* An allocation lives until its last outstanding 64 KiB unit is released. */
  long long host_direct_allocations(void);
++size_t host_direct_bytes(void);
  /* What sceKernelDebugOutText has written, as one string. */
+ void host_klog_text(char *out, unsigned long size);
+ 
+diff --git a/platform/tests/run-hollow.sh b/platform/tests/run-hollow.sh
+new file mode 100755
+index 0000000..87ddac2
+--- /dev/null
++++ b/platform/tests/run-hollow.sh
+@@ -0,0 +1,33 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-3.0-or-later
++# x86-64 Linux, GCC, pthreads and sanitizer runtimes.
++set -eu
++cd "$(dirname "$0")/.."
++build=$(mktemp -d)
++trap 'rm -rf "$build"' EXIT
++cc=${CC:-gcc}
++"$cc" --version | head -1
++export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1
++export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
++export TSAN_OPTIONS=halt_on_error=1
++for mode in ${MODES:-plain asan tsan}; do
++   case "$mode" in
++      plain) san= ;;
++      asan) san=-fsanitize=address,undefined ;;
++      tsan) san=-fsanitize=thread ;;
++      *) exit 2 ;;
++   esac
++   echo "=== $mode $san ==="
++   for test in test_hollow stress_hollow; do
++      # Do not fork through the thread sanitizer runtime.
++      if [ "$mode" = tsan ] && [ "$test" = test_hollow ]; then continue; fi
++      wrap=
++      if [ "$test" = test_hollow ]; then
++         wrap=-Wl,--wrap=sceKernelMapDirectMemory,--wrap=sceKernelReleaseDirectMemory,--wrap=sceKernelReserveVirtualRange
++      fi
++      "$cc" $wrap -std=gnu11 -O2 -g -fno-omit-frame-pointer -fno-pie -no-pie -pthread $san \
++         -Iinclude -Isrc -Itests "tests/$test.c" src/heap.c src/placement.c \
++         src/dlmalloc/mspace.c tests/host_kernel.c -o "$build/$test"
++      "$build/$test"
++   done
++done
+diff --git a/platform/tests/run-pinuse.sh b/platform/tests/run-pinuse.sh
+new file mode 100755
+index 0000000..0148056
+--- /dev/null
++++ b/platform/tests/run-pinuse.sh
+@@ -0,0 +1,11 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-3.0-or-later
++# Optional argument: absolute path to a platform tree (e.g. for the original).
++set -eu
++cd "$(dirname "$0")/.."
++src=${1:-.}
++build=$(mktemp -d)
++trap 'rm -rf "$build"' EXIT
++gcc -std=gnu11 -O2 -g -pthread -fno-pie -no-pie -fsanitize=thread -fno-omit-frame-pointer \
++    -I"$src/src" tests/test_pinuse.c "$src/src/dlmalloc/mspace.c" -o "$build/test"
++TSAN_OPTIONS=halt_on_error=1 "$build/test"
+diff --git a/platform/tests/run-tls.sh b/platform/tests/run-tls.sh
+new file mode 100644
+index 0000000..0f60b9e
+--- /dev/null
++++ b/platform/tests/run-tls.sh
+@@ -0,0 +1,19 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-3.0-or-later
++# The heap may not use thread-local variables: see START-HERE.md. GCC is enough for the first check, the second needs clang.
++set -eu
++cd "$(dirname "$0")/.."
++src=${1:-.}
++b=$(mktemp -d); trap 'rm -rf "$b"' EXIT
++bad=0
++for f in heap heap_wrap placement dlmalloc/mspace; do
++   gcc -std=gnu11 -O2 -w -I"$src/include" -I"$src/src" -c "$src/src/$f.c" -o "$b/x.o"
++   if readelf -sW "$b/x.o" | grep ' TLS '; then echo "FAIL: $f.c has a thread-local variable"; bad=1; fi
++done
++[ $bad = 0 ] && echo "PASS: no thread-local variables in the heap"
++C=$(command -v clang || command -v clang-20 || command -v clang-18 || true)
++[ -n "$C" ] || { echo "no clang: the freeze test was not run"; exit $bad; }
++"$C" -std=gnu11 -O2 -w -fno-pie -no-pie -pthread -femulated-tls -I"$src/include" -I"$src/src" -Itests tests/test_emutls.c \
++   "$src/src/heap.c" "$src/src/heap_wrap.c" "$src/src/placement.c" "$src/src/dlmalloc/mspace.c" tests/host_kernel.c \
++   -Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc,--wrap=posix_memalign,--wrap=malloc_usable_size -static-libgcc -o "$b/t"
++"$b/t"
+diff --git a/platform/tests/run-wrap.sh b/platform/tests/run-wrap.sh
+new file mode 100755
+index 0000000..7834253
+--- /dev/null
++++ b/platform/tests/run-wrap.sh
+@@ -0,0 +1,22 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-3.0-or-later
++# Optional argument: absolute path to the original handoff's platform directory.
++set -eu
++cd "$(dirname "$0")/.."
++build=$(mktemp -d)
++trap 'rm -rf "$build"' EXIT
++wrap=-Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc,--wrap=posix_memalign,--wrap=malloc_usable_size
++run_build() {
++   echo "$1"
++   src=$2
++   for file in "$src/src/heap.c" "$src/src/heap_wrap.c" "$src/src/placement.c" \
++               "$src/src/dlmalloc/mspace.c" tests/host_kernel.c; do
++      gcc -std=gnu11 -O2 -pthread -I"$src/include" -Itests -c "$file" -o "$build/$(basename "$file").o"
++   done
++   g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -fno-builtin -I"$src/include" -Itests \
++      $3 tests/wrap_smoke.cpp "$build"/*.o "$wrap" -o "$build/wrap"
++   size "$build/heap.c.o"
++   "$build/wrap"
++}
++if [ "$#" = 1 ]; then run_build 'Original heap, same host kernel' "$1" -DBEFORE; fi
++run_build 'Updated heap, after probe and one hollow/refill' . ''
+diff --git a/platform/tests/stress_hollow.c b/platform/tests/stress_hollow.c
+new file mode 100644
+index 0000000..5c7022e
+--- /dev/null
++++ b/platform/tests/stress_hollow.c
+@@ -0,0 +1,330 @@
++/*
++ * PS5 Platform - concurrent host exercise of the title heap.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++#define _POSIX_C_SOURCE 200809L
++#include "host_kernel.h"
++#include "ps5platform/heap.h"
++#include "ps5platform/kernel.h"
++
++#include <assert.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifdef NDEBUG
++#error "Run the heap tests with assertions enabled"
++#endif
++
++enum { WORKERS = 8, ROUNDS = 24, STEPS = 512, PAIRS = 64, SLOTS = 64, MAX_BYTES = 256 * 1024 };
++#define UNIT PS5_KERNEL_DIRECT_ALIGNMENT
++
++struct block {
++   unsigned char *p;
++   size_t bytes, offset;
++};
++
++struct worker {
++   unsigned index;
++   uint32_t seed;
++   size_t checked, zeros, resized, aligned, adjacent;
++   struct block neighbours[2 * PAIRS];
++};
++
++static struct worker workers[WORKERS];
++static unsigned char pattern[MAX_BYTES * 2];
++static const unsigned char zeros[MAX_BYTES];
++static pthread_barrier_t phase;
++static atomic_uint progress;
++static size_t released;
++static unsigned during_hollow, during_refill;
++
++static void
++sync_phase(void)
++{
++   const int result = pthread_barrier_wait(&phase);
++   assert(result == 0 || result == PTHREAD_BARRIER_SERIAL_THREAD);
++}
++
++static uint32_t
++advance(uint32_t *seed)
++{
++   uint32_t x = *seed;
++   x ^= x << 13;
++   x ^= x >> 17;
++   x ^= x << 5;
++   return *seed = x;
++}
++
++static void
++check(struct worker *w, const struct block *b, size_t n)
++{
++   assert(n <= b->bytes && b->bytes <= MAX_BYTES);
++   assert(b->p && ps5_heap_owns(b->p) && ps5_heap_usable_size(b->p) >= b->bytes);
++   if (memcmp(b->p, pattern + b->offset, n)) {
++      fprintf(stderr, "worker %u: data mismatch at %p (%zu bytes)\n", w->index, (void *)b->p, n);
++      abort();
++   }
++   w->checked += n;
++}
++
++static void
++fill(struct worker *w, struct block *b, size_t bytes)
++{
++   assert(b->p && (uintptr_t)b->p % 32 == 0 && bytes <= MAX_BYTES);
++   assert(ps5_heap_owns(b->p) && ps5_heap_usable_size(b->p) >= bytes);
++   b->bytes = bytes;
++   b->offset = advance(&w->seed) % MAX_BYTES;
++   memcpy(b->p, pattern + b->offset, bytes);
++}
++
++static void
++drop(struct worker *w, struct block *b)
++{
++   check(w, b, b->bytes);
++   ps5_heap_free(b->p);
++   *b = (struct block){0};
++}
++
++static void
++resize(struct worker *w, struct block *b, size_t bytes)
++{
++   check(w, b, b->bytes);
++   const size_t kept = bytes < b->bytes ? bytes : b->bytes;
++   b->p = ps5_heap_realloc(b->p, bytes);
++   b->bytes = bytes;
++   check(w, b, kept);
++   fill(w, b, bytes);
++   w->resized++;
++}
++
++static void
++exercise(struct worker *w, struct block *slots)
++{
++   for (unsigned i = 0; i < STEPS; i++) {
++      struct block *b = &slots[advance(&w->seed) % SLOTS];
++      const unsigned kind = advance(&w->seed) % 128;
++      const unsigned limit = kind == 0 ? MAX_BYTES : kind < 12 ? 32768 : 2048;
++      size_t n = 1 + advance(&w->seed) % limit;
++      if (b->p) {
++         if (advance(&w->seed) % 3)
++            drop(w, b);
++         else
++            resize(w, b, n);
++      } else {
++         switch (advance(&w->seed) % 4) {
++         case 0: {
++            const size_t alignment = (size_t)32 << (advance(&w->seed) % 12);
++            b->p = ps5_heap_memalign(alignment, n);
++            assert(b->p && (uintptr_t)b->p % alignment == 0);
++            w->aligned++;
++            break;
++         }
++         case 1:
++            n = (n + 7) & ~(size_t)7;
++            b->p = ps5_heap_calloc(n / 8, 8);
++            assert(b->p && !memcmp(b->p, zeros, n));
++            w->checked += n;
++            w->zeros++;
++            break;
++         default:
++            b->p = ps5_heap_malloc(n);
++         }
++         fill(w, b, n);
++      }
++      atomic_fetch_add_explicit(&progress, 1, memory_order_relaxed);
++   }
++}
++
++static void *
++worker_main(void *arg)
++{
++   struct worker *w = arg;
++   struct worker *prev = &workers[(w->index + WORKERS - 1) % WORKERS];
++   struct block slots[SLOTS] = {0};
++   struct block survivor = {0};
++   sync_phase(); /* All eight threads make their first allocation together. */
++   for (unsigned r = 0; r < ROUNDS; r++) {
++      for (unsigned i = 0; i < 2 * PAIRS; i++) {
++         struct block *b = &w->neighbours[i];
++         b->p = ps5_heap_malloc(80);
++         fill(w, b, 80);
++         if ((i & 1) && (uintptr_t)b->p == (uintptr_t)w->neighbours[i - 1].p + 96)
++            w->adjacent++;
++      }
++      if (!r) {
++         survivor.p = ps5_heap_malloc(MAX_BYTES);
++         fill(w, &survivor, MAX_BYTES);
++      }
++      sync_phase(); /* Publish the pairs before ownership is split. */
++      sync_phase(); /* Probe complete, hollow starts. */
++      for (unsigned i = 0; i < 2 * PAIRS; i += 2) {
++         /* Concurrent operations on adjacent chunks in each arena. The odd
++          * one is resized/freed by a thread other than its allocator. */
++         drop(w, &w->neighbours[i]);
++         struct block *other = &prev->neighbours[i + 1];
++         if (i % 8 == 0)
++            resize(w, other, 160);
++         drop(w, other);
++      }
++      exercise(w, slots);
++      sync_phase(); /* Holes must now be present. */
++      check(w, &survivor, survivor.bytes);
++      exercise(w, slots);
++      sync_phase(); /* Refill starts. */
++      exercise(w, slots);
++      check(w, &survivor, survivor.bytes);
++      sync_phase(); /* Refill complete. No neighbour record is in use. */
++   }
++   for (unsigned i = 0; i < SLOTS; i++)
++      if (slots[i].p)
++         drop(w, &slots[i]);
++   drop(w, &survivor);
++   return NULL;
++}
++
++static void
++check_bins(size_t bytes, size_t whole, const size_t *bins)
++{
++   size_t sum = 0;
++   for (unsigned i = 0; i < PS5_HEAP_BINS; i++)
++      sum += bins[i];
++   assert(sum == bytes && whole <= bytes && whole % UNIT == 0);
++}
++
++static void
++inspect(void)
++{
++   struct ps5_heap_report report;
++   ps5_heap_report(&report);
++   assert(report.arena_count >= WORKERS && report.top_count == PS5_HEAP_TOP);
++   assert(report.slowest_arena_ns <= report.elapsed_ns);
++   check_bins(report.free_bytes, report.whole_unit_bytes, report.bins);
++   size_t previous = report.free_bytes;
++   unsigned seen = 0;
++   for (unsigned i = 0; i < report.top_count; i++) {
++      const struct ps5_heap_arena_report *a = &report.top[i];
++      assert(a->index < 32 && !(seen & (1u << a->index)));
++      seen |= 1u << a->index;
++      assert(a->free_bytes <= previous);
++      check_bins(a->free_bytes, a->whole_unit_bytes, a->bins);
++      previous = a->free_bytes;
++   }
++}
++
++static struct ps5_heap_stats
++snapshot(void)
++{
++   struct ps5_heap_stats s;
++   ps5_heap_stats(&s);
++   assert(s.arenas >= WORKERS && s.mapped_bytes <= s.peak_bytes);
++   assert(s.hollow_enabled && !s.stranded_bytes && !s.quarantined_bytes && !s.quarantined_blocks);
++   assert(!s.libc_fallbacks && s.hollow_bytes % UNIT == 0);
++   return s;
++}
++
++static void *
++observer_main(void *arg)
++{
++   (void)arg;
++   sync_phase();
++   for (unsigned r = 0; r < ROUNDS; r++) {
++      sync_phase();
++      sync_phase();
++      inspect();
++      (void)snapshot();
++      ps5_heap_trim();
++      sync_phase();
++      inspect();
++      assert(snapshot().hollow_bytes > 0);
++      sync_phase();
++      ps5_heap_trim();
++      (void)snapshot();
++      inspect();
++      sync_phase();
++   }
++   return NULL;
++}
++
++static void *
++maintenance_main(void *arg)
++{
++   (void)arg;
++   sync_phase();
++   for (unsigned r = 0; r < ROUNDS; r++) {
++      sync_phase();
++      if (!r) {
++         ps5_heap_refill();
++         assert(ps5_heap_hollow_test());
++         assert(ps5_heap_hollow_test());
++      }
++      assert(!snapshot().hollow_bytes);
++      sync_phase();
++      unsigned before = atomic_load_explicit(&progress, memory_order_relaxed);
++      const size_t bytes = ps5_heap_hollow();
++      during_hollow += atomic_load_explicit(&progress, memory_order_relaxed) != before;
++      assert(bytes && bytes % UNIT == 0);
++      released += bytes;
++      sync_phase();
++      assert(ps5_heap_hollow() == 0);
++      const struct ps5_heap_stats held = snapshot();
++      assert(held.hollow_blocks && held.hollow_bytes == bytes);
++      sync_phase();
++      before = atomic_load_explicit(&progress, memory_order_relaxed);
++      ps5_heap_refill();
++      during_refill += atomic_load_explicit(&progress, memory_order_relaxed) != before;
++      ps5_heap_refill();
++      const struct ps5_heap_stats full = snapshot();
++      assert(!full.hollow_blocks && !full.hollow_bytes);
++      sync_phase();
++   }
++   return NULL;
++}
++
++int
++main(void)
++{
++   uint32_t seed = 0x65b98291u;
++   for (size_t i = 0; i < sizeof(pattern); i++)
++      pattern[i] = (unsigned char)advance(&seed);
++   pthread_t threads[WORKERS + 2];
++   assert(!pthread_barrier_init(&phase, NULL, WORKERS + 2));
++   for (unsigned i = 0; i < WORKERS; i++) {
++      workers[i].index = i;
++      workers[i].seed = 0x5912beefu + i * 7919u;
++      assert(!pthread_create(&threads[i], NULL, worker_main, &workers[i]));
++   }
++   assert(!pthread_create(&threads[WORKERS], NULL, maintenance_main, NULL));
++   assert(!pthread_create(&threads[WORKERS + 1], NULL, observer_main, NULL));
++   for (unsigned i = 0; i < WORKERS + 2; i++)
++      assert(!pthread_join(threads[i], NULL));
++   assert(!pthread_barrier_destroy(&phase));
++
++   size_t checked = 0, adjacent = 0, aligned = 0, zeros_checked = 0, resized = 0;
++   for (unsigned i = 0; i < WORKERS; i++) {
++      const struct worker *w = &workers[i];
++      assert(w->adjacent && w->aligned && w->zeros && w->resized);
++      checked += w->checked;
++      adjacent += w->adjacent;
++      aligned += w->aligned;
++      zeros_checked += w->zeros;
++      resized += w->resized;
++   }
++   assert(during_hollow && during_refill);
++   assert(progress == WORKERS * ROUNDS * 3 * STEPS);
++   ps5_heap_trim();
++   inspect();
++   const struct ps5_heap_stats s = snapshot();
++   assert(!s.hollow_bytes && !s.hollow_blocks && s.in_use_bytes <= s.mapped_bytes);
++   assert(host_direct_bytes() == s.mapped_bytes && host_invalid_operations() == 0);
++   printf("stress PASS: %d workers + maintenance + observer, %d rounds, %u random operations, "
++          "%zu cross-thread pairs (%zu adjacent), %zu aligned, %zu calloc, %zu realloc, "
++          "%zu bytes checked\n", WORKERS, ROUNDS, progress, (size_t)WORKERS * ROUNDS * PAIRS,
++          adjacent, aligned, zeros_checked, resized, checked);
++   printf("worker progress during %u hollow and %u refill calls, %zu bytes released cumulatively, "
++          "%zu mapped = host direct, zero invalid operations or quarantines\n",
++          during_hollow, during_refill, released, s.mapped_bytes);
++   return 0;
++}
+diff --git a/platform/tests/test_emutls.c b/platform/tests/test_emutls.c
+new file mode 100644
+index 0000000..90e0021
+--- /dev/null
++++ b/platform/tests/test_emutls.c
+@@ -0,0 +1,16 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <signal.h>
++#ifdef NEW
++#include "ps5platform/heap.h"
++#endif
++static void late(int s) { (void)s; static const char m[] = "FROZEN: no answer after 5 seconds\n"; write(1, m, sizeof m - 1); _exit(3); }
++static void *work(void *v) { char *volatile p[4000]; for (int i = 0; i < 4000; i++) { p[i] = malloc(1000 + i); memset(p[i], 7, 1000 + i); } for (int i = 0; i < 4000; i++) free(p[i]); return v; }
++int main(void) {
++   signal(SIGALRM, late); alarm(5);
++   pthread_t t[8]; for (int i = 0; i < 8; i++) pthread_create(t + i, 0, work, 0); for (int i = 0; i < 8; i++) pthread_join(t[i], 0);
++   write(1, "threads done\n", 13); return 0; }
 diff --git a/platform/tests/test_fdv.c b/platform/tests/test_fdv.c
 index feefdfd..c15df71 100644
 --- a/platform/tests/test_fdv.c
@@ -678,6 +2455,563 @@ index feefdfd..c15df71 100644
     run("threads", case_threads);
     run("host kernel", case_host_kernel);
     printf("fdv: all passed\n");
+diff --git a/platform/tests/test_hollow.c b/platform/tests/test_hollow.c
+new file mode 100644
+index 0000000..951486a
+--- /dev/null
++++ b/platform/tests/test_hollow.c
+@@ -0,0 +1,488 @@
++/*
++ * PS5 Platform - isolated host checks for the title heap.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++#define _GNU_SOURCE
++#include <sys/mman.h>
++#include "host_kernel.h"
++#include "ps5platform/heap.h"
++#include "ps5platform/kernel.h"
++
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#ifdef NDEBUG
++#error "Run these tests with assertions enabled"
++#endif
++#define U PS5_KERNEL_DIRECT_ALIGNMENT
++#define M ((size_t)1 << 20)
++
++static struct ps5_heap_stats
++snapshot(void)
++{
++   struct ps5_heap_stats s;
++   ps5_heap_stats(&s);
++   assert(s.mapped_bytes + s.stranded_bytes == host_direct_bytes());
++   assert(s.peak_bytes >= s.mapped_bytes && s.in_use_bytes <= s.mapped_bytes);
++   assert(s.hollow_bytes % U == 0 && s.quarantined_blocks <= s.hollow_blocks);
++   assert(host_invalid_operations() == 0);
++   return s;
++}
++
++/* Simulate successful syscalls with unwanted results, in addition to
++ * ordinary error returns. These link-time wrappers are test-only. */
++static enum { NORMAL, CORRUPT_LEFT, CORRUPT_RIGHT, WRONG_MAP, OCCUPY } anomaly;
++static unsigned char *test_base, *foreign;
++static size_t foreign_size;
++
++int32_t __real_sceKernelMapDirectMemory(void **, size_t, int, int, int64_t, size_t);
++int32_t __real_sceKernelReserveVirtualRange(void **, size_t, int, size_t);
++int32_t __real_sceKernelReleaseDirectMemory(int64_t, size_t);
++
++int32_t
++__wrap_sceKernelMapDirectMemory(void **at, size_t n, int prot, int flags, int64_t phys, size_t align)
++{
++   if (anomaly == WRONG_MAP && (flags & PS5_KERNEL_MAP_FIXED)) {
++      /* The requested address is already reserved. A non-fixed call
++       * therefore returns a different, valid address. */
++      flags = 0;
++      anomaly = NORMAL;
++   }
++   int32_t rc = __real_sceKernelMapDirectMemory(at, n, prot, flags, phys, align);
++   if (!rc && n == 3 * U && !flags)
++      test_base = *at;
++   return rc;
++}
++
++int32_t
++__wrap_sceKernelReleaseDirectMemory(int64_t start, size_t n)
++{
++   int32_t rc = __real_sceKernelReleaseDirectMemory(start, n);
++   if (!rc && n == U && (anomaly == CORRUPT_LEFT || anomaly == CORRUPT_RIGHT)) {
++      test_base[(anomaly == CORRUPT_LEFT ? 0 : 2 * U) + 103] ^= 1;
++      anomaly = NORMAL;
++   }
++   return rc;
++}
++
++int32_t
++__wrap_sceKernelReserveVirtualRange(void **at, size_t n, int flags, size_t align)
++{
++   if (anomaly == OCCUPY) {
++      assert(*at && !flags);
++      foreign = mmap(*at, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS |
++                     MAP_FIXED_NOREPLACE, -1, 0);
++      assert(foreign == *at);
++      foreign_size = n;
++      memset(foreign, 0xd3, n);
++      assert(!ps5_heap_owns(foreign) && !ps5_heap_owns(foreign + n - 1));
++      anomaly = NORMAL;
++   }
++   return __real_sceKernelReserveVirtualRange(at, n, flags, align);
++}
++
++static void
++bad_probe(int mode, int unused)
++{
++   (void)unused;
++   anomaly = mode;
++   assert(!ps5_heap_hollow_test() && anomaly == NORMAL);
++   assert(!ps5_heap_hollow_test());
++   ps5_heap_trim();
++   assert(!snapshot().mapped_bytes && !host_direct_bytes() && !host_direct_allocations());
++}
++
++static void
++displaced(int mode, int fail_cleanup)
++{
++   assert(ps5_heap_hollow_test());
++   unsigned char *p = ps5_heap_malloc(4096);
++   assert(p);
++   memset(p, 28, 4096);
++   if (mode == OCCUPY) {
++      anomaly = mode;
++      if (fail_cleanup)
++         host_fail(HOST_CALL_UNMAP, 2);
++      assert(ps5_heap_hollow());
++   } else {
++      assert(ps5_heap_hollow());
++      anomaly = mode;
++      if (fail_cleanup)
++         host_fail(HOST_CALL_UNMAP, 1);
++   }
++   ps5_heap_refill();
++   assert(anomaly == NORMAL && snapshot().quarantined_blocks == 1);
++   if (fail_cleanup)
++      assert(host_failures(HOST_CALL_UNMAP));
++   ps5_heap_trim();
++   assert(!snapshot().stranded_bytes && !snapshot().hollow_enabled);
++   void *q = ps5_heap_malloc(2 * M);
++   assert(q && ps5_heap_owns(q) && ps5_heap_owns(p));
++   memset(q, 0x73, 2 * M);
++   ps5_heap_free(q);
++   ps5_heap_refill();
++   for (unsigned i = 0; i < 4096; i++)
++      assert(p[i] == 28);
++   ps5_heap_free(p);
++   if (mode == OCCUPY) {
++      for (size_t i = 0; i < foreign_size; i++) {
++         assert(foreign[i] == 0xd3);
++         assert(!ps5_heap_owns(foreign + i));
++      }
++      assert(!munmap(foreign, foreign_size));
++   }
++   snapshot();
++}
++
++static void
++probe_fault(int kind, int nth)
++{
++   host_fail(kind, nth);
++   assert(!ps5_heap_hollow_test() && host_failures(kind));
++   assert(!snapshot().hollow_enabled);
++   ps5_heap_refill();
++   assert(!ps5_heap_hollow());
++   ps5_heap_trim();
++   snapshot();
++   host_fail(HOST_CALL_NONE, 0);
++   ps5_heap_trim();
++   assert(!ps5_heap_hollow_test());
++   assert(!snapshot().mapped_bytes && !host_direct_bytes() && !host_direct_allocations());
++   void *p = ps5_heap_malloc(300);
++   assert(p && !ps5_heap_hollow());
++   ps5_heap_free(p);
++}
++
++static void
++ordinary_fault(int kind, int nth)
++{
++   if (kind == HOST_CALL_ALLOCATE_FOR_APP)
++      host_payload_mode(true);
++   host_fail(kind, nth);
++   void *p = ps5_heap_malloc(4096);
++   assert(host_failures(kind));
++   /* Initial reserve has multiple candidates. Plain direct allocation
++    * can fall back to ForApp if the routine is linked. */
++   if (kind == HOST_CALL_ALLOCATE_PLAIN || (kind == HOST_CALL_RESERVE && nth == 1) ||
++       (kind == HOST_CALL_ALLOCATE && nth == 1))
++      assert(p);
++   else
++      assert(!p);
++   if (p)
++      ps5_heap_free(p);
++   else
++      assert(!host_direct_bytes());
++   snapshot();
++}
++
++static void
++held_fault(int kind, int nth)
++{
++   ps5_heap_refill();
++   assert(!ps5_heap_hollow() && ps5_heap_hollow_test());
++   unsigned char *guard = ps5_heap_malloc(4096);
++   memset(guard, 0x3b, 4096);
++   const struct ps5_heap_stats before = snapshot();
++   const bool refill = kind == HOST_CALL_MAP || kind == HOST_CALL_SIZE ||
++                       kind == HOST_CALL_ALLOCATE_PLAIN;
++   if (!refill)
++      host_fail(kind, nth);
++   size_t released = ps5_heap_hollow();
++   assert(snapshot().hollow_bytes == released);
++   assert(snapshot().in_use_bytes == before.in_use_bytes);
++   if (refill) {
++      assert(released && snapshot().hollow_blocks == 1);
++      host_fail(kind, nth);
++   }
++   ps5_heap_refill();
++   assert(host_failures(kind));
++   struct ps5_heap_stats failed = snapshot();
++   assert(!failed.hollow_enabled && failed.in_use_bytes == before.in_use_bytes);
++   assert(failed.quarantined_blocks == (kind != HOST_CALL_UNMAP));
++   if (kind == HOST_CALL_RELEASE)
++      assert(!released && failed.stranded_bytes && failed.quarantined_bytes);
++   if (kind == HOST_CALL_UNMAP)
++      assert(failed.mapped_bytes == before.mapped_bytes && failed.hollow_bytes == 0);
++   if (refill || kind == HOST_CALL_RESERVE)
++      assert(failed.hollow_bytes && failed.hollow_bytes == released);
++   ps5_heap_trim();
++   snapshot();
++   host_fail(HOST_CALL_NONE, 0);
++   ps5_heap_trim();
++   const struct ps5_heap_stats cleaned = snapshot();
++   assert(!cleaned.stranded_bytes);
++   assert(cleaned.mapped_bytes + cleaned.hollow_bytes == before.mapped_bytes);
++   assert(!ps5_heap_hollow_test() && !ps5_heap_hollow());
++   ps5_heap_refill();
++   ps5_heap_refill();
++   assert(snapshot().hollow_bytes == cleaned.hollow_bytes);
++   assert(snapshot().quarantined_blocks == failed.quarantined_blocks);
++   /* An accidentally freed inaccessible block should fault under reuse. */
++   for (int i = 0; i < 12; i++) {
++      void *p = ps5_heap_malloc(M + i * 8192);
++      assert(p);
++      memset(p, 0x42, M + i * 8192);
++      ps5_heap_free(p);
++   }
++   for (unsigned i = 0; i < 4096; i++)
++      assert(guard[i] == 0x3b);
++   ps5_heap_free(guard);
++   snapshot();
++}
++
++static void
++two_faults(int stage, int nth)
++{
++   if (stage) {
++      assert(ps5_heap_hollow_test());
++      assert(ps5_heap_malloc(1024) && ps5_heap_hollow());
++   }
++   host_fail(HOST_CALL_MAP, nth);
++   host_fail(HOST_CALL_RELEASE, nth);
++   if (stage)
++      ps5_heap_refill();
++   else
++      assert(!ps5_heap_malloc(64));
++   assert(host_failures(HOST_CALL_MAP) && host_failures(HOST_CALL_RELEASE));
++   assert(snapshot().stranded_bytes);
++   host_fail(HOST_CALL_NONE, 0);
++   ps5_heap_trim();
++   assert(!snapshot().stranded_bytes);
++   assert(snapshot().quarantined_blocks == (unsigned)stage);
++   if (!stage)
++      assert(!host_direct_bytes());
++}
++
++static void
++mixed(int kind, int nth)
++{
++   /* Several independent holes. A failure on one must not strand
++    * eligible neighbours, even though new hollowing is now disabled. */
++   assert(ps5_heap_hollow_test());
++   void *p[4];
++   for (unsigned i = 0; i < 4; i++) {
++      p[i] = ps5_heap_malloc(19 * U);
++      assert(p[i]);
++      memset(p[i], i + 1, 19 * U);
++   }
++   struct ps5_heap_stats initial = snapshot();
++   if (kind == HOST_CALL_RELEASE)
++      host_fail(kind, nth);
++   assert(ps5_heap_hollow() && snapshot().hollow_blocks >= 2);
++   if (kind != HOST_CALL_RELEASE)
++      host_fail(kind, nth);
++   ps5_heap_refill();
++   assert(host_failures(kind) == 1);
++   host_fail(HOST_CALL_NONE, 0);
++   ps5_heap_trim();
++   const struct ps5_heap_stats left = snapshot();
++   assert(left.quarantined_blocks == 1 && left.hollow_blocks == 1 && left.hollow_bytes > 0);
++   assert(left.in_use_bytes == initial.in_use_bytes);
++   assert(left.mapped_bytes + left.hollow_bytes == initial.mapped_bytes);
++   for (unsigned i = 0; i < 4; i++) {
++      for (size_t j = 0; j < 19 * U; j++)
++         assert(((unsigned char *)p[i])[j] == i + 1);
++      ps5_heap_free(p[i]);
++   }
++   ps5_heap_trim();
++   snapshot();
++}
++
++static void
++cross_parts(int kind, int nth)
++{
++   /* Recut a previously refilled segment with different boundaries. */
++   assert(ps5_heap_hollow_test());
++   void *p = ps5_heap_malloc(5 * U);
++   unsigned char *a = ps5_heap_malloc(80);
++   void *q = ps5_heap_malloc(6 * U);
++   unsigned char *b = ps5_heap_malloc(80);
++   memset(a, 11, 80);
++   memset(b, 27, 80);
++   ps5_heap_free(p);
++   ps5_heap_free(q);
++   assert(ps5_heap_hollow() && snapshot().hollow_blocks >= 3);
++   ps5_heap_refill();
++   for (unsigned i = 0; i < 80; i++)
++      assert(a[i] == 11 && b[i] == 27);
++   ps5_heap_free(a);
++   ps5_heap_free(b);
++   const struct ps5_heap_stats before = snapshot();
++   if (kind)
++      host_fail(kind, nth);
++   const size_t returned = ps5_heap_hollow();
++   assert(snapshot().hollow_bytes == returned);
++   if (kind) {
++      assert(host_failures(kind) && snapshot().stranded_bytes);
++      assert(snapshot().quarantined_blocks == 1);
++   } else
++      assert(returned > 0);
++   host_fail(HOST_CALL_NONE, 0);
++   ps5_heap_trim();
++   assert(!snapshot().stranded_bytes);
++   ps5_heap_refill();
++   const struct ps5_heap_stats s = snapshot();
++   assert(s.in_use_bytes == before.in_use_bytes);
++   assert(s.mapped_bytes + s.hollow_bytes == before.mapped_bytes);
++   assert(s.hollow_blocks == (unsigned)(kind != 0));
++}
++
++static void
++teardown(int kind, int nth)
++{
++   assert(ps5_heap_hollow_test());
++   void *p[3];
++   for (unsigned i = 0; i < 3; i++) {
++      p[i] = ps5_heap_malloc(19 * U);
++      assert(p[i]);
++   }
++   const struct ps5_heap_stats before = snapshot();
++   assert(before.segments == 3 && ps5_heap_hollow());
++   /* Steal the returned direct memory so the new backing has to move. */
++   const size_t stolen = 8 * U;
++   int64_t extra;
++   assert(!sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), stolen, U,
++                                          PS5_KERNEL_DIRECT_TYPE_CPU, &extra));
++   ps5_heap_refill();
++   assert(!sceKernelReleaseDirectMemory(extra, stolen));
++   assert(snapshot().mapped_bytes == before.mapped_bytes);
++   assert(host_direct_allocations() > 3);
++   /* The middle segment is neither the arena state nor the current top. */
++   ps5_heap_free(p[1]);
++   if (kind)
++      host_fail(kind, nth);
++   ps5_heap_trim();
++   if (kind)
++      assert(host_failures(kind) && !snapshot().hollow_enabled);
++   if (kind == HOST_CALL_RELEASE)
++      assert(snapshot().stranded_bytes);
++   if (kind == HOST_CALL_UNMAP)
++      assert(snapshot().mapped_bytes == before.mapped_bytes);
++   host_fail(HOST_CALL_NONE, 0);
++   ps5_heap_trim();
++   assert(snapshot().mapped_bytes == before.mapped_bytes - 2 * M);
++   assert(!snapshot().stranded_bytes);
++   assert(snapshot().segments == (kind == HOST_CALL_RESERVE ? 3u : 2u));
++   void *again = ps5_heap_malloc(19 * U);
++   assert(again);
++   if (kind == HOST_CALL_RESERVE)
++      assert(again != p[1]);
++   memset(again, 9, 19 * U);
++   ps5_heap_free(again);
++   ps5_heap_free(p[0]);
++   ps5_heap_free(p[2]);
++   ps5_heap_trim();
++   snapshot();
++}
++
++static void
++bins(int unused, int unused2)
++{
++   (void)unused;
++   (void)unused2;
++   struct ps5_heap_report before, after;
++   ps5_heap_report(&before);
++   assert(!before.arena_count && !before.top_count && !before.free_bytes);
++   /* 32-byte alignment, 16-byte overhead; inspect skips 32 or 64
++    * bytes. Check each inclusive lower boundary and aligned unit sum. */
++   const size_t sizes[] = {80, 288, 4128, 65568, 524320};
++   const size_t expected[] = {64, 256, 4096, 65536, 524288};
++   void *p[5], *pin[5];
++   size_t whole = 0, sum = 0;
++   for (unsigned i = 0; i < 5; i++) {
++      p[i] = ps5_heap_malloc(sizes[i]);
++      pin[i] = ps5_heap_malloc(96);
++      assert(p[i] && pin[i]);
++      const uintptr_t start = (uintptr_t)p[i] + (i ? 48 : 16);
++      const uintptr_t lo = (start + U - 1) & ~(U - 1);
++      const uintptr_t hi = (start + expected[i]) & ~(U - 1);
++      whole += hi > lo ? hi - lo : 0;
++      sum += expected[i];
++   }
++   ps5_heap_report(&before);
++   for (unsigned i = 0; i < 5; i++)
++      ps5_heap_free(p[i]);
++   ps5_heap_report(&after);
++   for (unsigned i = 0; i < 5; i++) {
++      assert(after.bins[i] == before.bins[i] + expected[i]);
++      ps5_heap_free(pin[i]);
++   }
++   assert(after.top_count == 1 && after.arena_count == 1 && after.top[0].index == 0);
++   assert(after.free_bytes == before.free_bytes + sum);
++   assert(after.whole_unit_bytes == before.whole_unit_bytes + whole);
++   assert(after.top[0].free_bytes == after.free_bytes && after.slowest_arena_ns <= after.elapsed_ns);
++}
++
++static unsigned passed;
++static void
++run(void (*fn)(int, int), const char *name, int kind, int nth)
++{
++   /* A process per case, before initialization, so a latched failure
++    * can only be cleared by a fresh process. */
++   fflush(NULL);
++   const pid_t pid = fork();
++   assert(pid != -1);
++   if (!pid) {
++      fn(kind, nth);
++      _exit(0);
++   }
++   int status;
++   assert(waitpid(pid, &status, 0) == pid);
++   if (!WIFEXITED(status) || WEXITSTATUS(status)) {
++      fprintf(stderr, "FAILED %s kind=%d nth=%d status=%d\n", name, kind, nth, status);
++      exit(1);
++   }
++   passed++;
++}
++#define RUN(fn, k, n) run(fn, #fn, k, n)
++
++int
++main(void)
++{
++   const int probe_calls[] = {HOST_CALL_SIZE, HOST_CALL_ALLOCATE_PLAIN, HOST_CALL_MAP,
++                               HOST_CALL_UNMAP, HOST_CALL_RESERVE, HOST_CALL_RELEASE};
++   const int occurrences[] = {2, 2, 2, 2, 1, 4};
++   for (unsigned i = 0; i < 6; i++) {
++      for (int n = 1; n <= occurrences[i]; n++)
++         RUN(probe_fault, probe_calls[i], n);
++      RUN(probe_fault, probe_calls[i], -1);
++   }
++   printf("probe PASS: %u cases, every successful-path call site once, each kind persistent, disable latched\n", passed);
++   for (int n = -1; n <= 1; n += 2) {
++      const int normal[] = {HOST_CALL_SIZE, HOST_CALL_ALLOCATE, HOST_CALL_ALLOCATE_PLAIN,
++                            HOST_CALL_ALLOCATE_FOR_APP, HOST_CALL_MAP, HOST_CALL_RESERVE};
++      for (unsigned i = 0; i < sizeof(normal) / sizeof(normal[0]); i++)
++         RUN(ordinary_fault, normal[i], n);
++      for (unsigned i = 0; i < 6; i++)
++         RUN(held_fault, probe_calls[i], n);
++      RUN(two_faults, 0, n);
++      RUN(two_faults, 1, n);
++      RUN(cross_parts, HOST_CALL_RELEASE, n);
++      RUN(teardown, HOST_CALL_RELEASE, n);
++      RUN(teardown, HOST_CALL_UNMAP, n);
++      RUN(teardown, HOST_CALL_RESERVE, n);
++   }
++   RUN(teardown, HOST_CALL_RELEASE, 2);
++   RUN(teardown, HOST_CALL_RELEASE, 3);
++   RUN(teardown, 0, 0);
++   RUN(cross_parts, 0, 0);
++   RUN(cross_parts, HOST_CALL_RELEASE, 2);
++   RUN(mixed, HOST_CALL_RELEASE, 2);
++   RUN(mixed, HOST_CALL_MAP, 2);
++   RUN(mixed, HOST_CALL_ALLOCATE_PLAIN, 2);
++   RUN(bins, 0, 0);
++   RUN(bad_probe, CORRUPT_LEFT, 0);
++   RUN(bad_probe, CORRUPT_RIGHT, 0);
++   RUN(bad_probe, WRONG_MAP, 0);
++   RUN(displaced, WRONG_MAP, 0);
++   RUN(displaced, WRONG_MAP, 1);
++   RUN(displaced, OCCUPY, 0);
++   RUN(displaced, OCCUPY, 1);
++   printf("heap PASS: %u isolated cases total, including partial cleanup, permanent quarantine,\n"
++          "split release, relocated refill, map + cleanup failures, bin boundaries and unit totals\n", passed);
++   return 0;
++}
+diff --git a/platform/tests/test_pinuse.c b/platform/tests/test_pinuse.c
+new file mode 100644
+index 0000000..d6cedf2
+--- /dev/null
++++ b/platform/tests/test_pinuse.c
+@@ -0,0 +1,57 @@
++/*
++ * Minimal neighbouring-free reproducer for the imported mspace build.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++#define _GNU_SOURCE
++#include "dlmalloc/names.h"
++#include <assert.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <sys/mman.h>
++
++void *create_mspace(size_t, int);
++void *mspace_malloc(void *, size_t);
++void mspace_free(void *, void *);
++static void *arena, *a, *b;
++static pthread_barrier_t start;
++
++void *ps5p_heap_map(size_t size)
++{
++   return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++}
++
++int ps5p_heap_unmap(void *p, size_t size)
++{
++   return munmap(p, size);
++}
++
++static void *worker(void *arg)
++{
++   void **block = arg;
++   pthread_barrier_wait(&start);
++   for (int i = 0; i < 50000; i++) {
++      mspace_free(arena, *block);
++      *block = mspace_malloc(arena, 80);
++      assert(*block);
++   }
++   return NULL;
++}
++
++int main(void)
++{
++   pthread_t t;
++   assert(!pthread_barrier_init(&start, NULL, 2));
++   arena = create_mspace(0, 1);
++   assert(arena);
++   a = mspace_malloc(arena, 80);
++   b = mspace_malloc(arena, 80);
++   assert((uintptr_t)b - (uintptr_t)a == 96);
++   assert(!pthread_create(&t, NULL, worker, &a));
++   worker(&b);
++   assert(!pthread_join(t, NULL));
++   mspace_free(arena, a);
++   mspace_free(arena, b);
++   assert(!pthread_barrier_destroy(&start));
++   puts("Neighbour free test completed (2 x 50000 iterations)");
++}
 diff --git a/platform/tests/test_platform.c b/platform/tests/test_platform.c
 index 3646eeb..b05d028 100644
 --- a/platform/tests/test_platform.c
@@ -762,3 +3096,92 @@ index 3646eeb..b05d028 100644
  
     /* Blocks one thread allocated, freed and resized by others. */
     enum { handed = 4096 };
+diff --git a/platform/tests/wrap_smoke.cpp b/platform/tests/wrap_smoke.cpp
+new file mode 100644
+index 0000000..00c890f
+--- /dev/null
++++ b/platform/tests/wrap_smoke.cpp
+@@ -0,0 +1,83 @@
++/*
++ * PS5 Platform - C++ interface and linker-wrap smoke test.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++#include "ps5platform/heap.h"
++extern "C" {
++#include "host_kernel.h"
++}
++#include <algorithm>
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++
++static unsigned long long now_ns()
++{
++   timespec t{};
++   assert(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) == 0);
++   return t.tv_sec * 1000000000ull + t.tv_nsec;
++}
++
++/* Same small, cache-hot workload in the before and after builds.
++ * Measures a single thread's CPU cost only. No game or GPU timing. */
++static double sample()
++{
++   constexpr unsigned iterations = 300000;
++   void *ring[128]{};
++   unsigned x = 1337;
++   const auto start = now_ns();
++   for (unsigned i = 0; i < iterations; ++i) {
++      x = x * 1664525u + 1013904223u;
++      void *&slot = ring[i % 128];
++      std::free(slot);
++      slot = std::malloc(32 + (x >> 24));
++      assert(slot);
++      *static_cast<volatile unsigned char *>(slot) = static_cast<unsigned char>(x);
++   }
++   for (auto p : ring)
++      std::free(p);
++   return (now_ns() - start) / double(iterations);
++}
++
++int main()
++{
++   auto p = static_cast<unsigned char *>(std::calloc(512, 1));
++   assert(p && ps5_heap_owns(p));
++   for (int i = 0; i < 512; ++i)
++      assert(p[i] == 0);
++   std::memset(p, 0x6d, 512);
++#ifndef BEFORE
++   struct ps5_heap_stats s{};
++   struct ps5_heap_report r{};
++   assert(ps5_heap_hollow_test() && ps5_heap_hollow());
++   ps5_heap_stats(&s);
++   ps5_heap_report(&r);
++   assert(s.hollow_bytes && r.top_count == 1);
++   ps5_heap_refill();
++   ps5_heap_stats(&s);
++   assert(!s.hollow_bytes && s.hollow_enabled);
++#endif
++   /* Force the wrapped realloc to move from direct memory to libc. */
++   host_fail(HOST_CALL_ALLOCATE, -1);
++   p = static_cast<unsigned char *>(std::realloc(p, 4u << 20));
++   assert(p && !ps5_heap_owns(p));
++   for (int i = 0; i < 512; ++i)
++      assert(p[i] == 0x6d);
++   std::free(p);
++   host_fail(HOST_CALL_NONE, 0);
++   struct ps5_heap_stats summary{};
++   ps5_heap_stats(&summary);
++   assert(summary.libc_fallbacks && host_direct_bytes() == summary.mapped_bytes);
++   (void)sample();
++   double ns[9];
++   std::printf("wrap PASS, single thread CPU ns/pair (9 x 300000):");
++   for (double &v : ns) {
++      v = sample();
++      std::printf(" %.2f", v);
++   }
++   std::sort(ns, ns + 9);
++   std::printf("  median %.2f\n", ns[4]);
++   assert(!host_invalid_operations());
++}
