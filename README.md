@@ -25,7 +25,7 @@ Made by **StarOcean101**.
 Build 70, January 1, 2027. The first version after 1.0 (build 57).
 
 > [!IMPORTANT]
-> **1.01 has not been started on a console yet.** The newest build with results from a real PS5 is 59. Everything after it was tested on a PC only. If 1.01 gives you trouble, your previous version is still there: in Afterlife's own folder, delete `eboot.bin` and rename `eboot.bin.old` to `eboot.bin`.
+> **1.01 starts and runs on a PS5, tested with Soulcalibur V.** Other games have not been tried with it yet. If 1.01 gives you trouble, your previous version is still there: in Afterlife's own folder, delete `eboot.bin` and rename `eboot.bin.old` to `eboot.bin`.
 
 **Fixed**
 
@@ -255,7 +255,7 @@ The first start of a game is slow, because its code and graphics programs are tr
 ## Known problems
 
 - Few games have been tested: see [Tested games](#tested-games).
-- Version 1.01 itself (build 70) has not been tested on a console yet: see [New in 1.01](#new-in-101).
+- Version 1.01 itself (build 70) has been tested on a console with Soulcalibur V only: see [New in 1.01](#new-in-101).
 - Textures put into FINAL FANTASY XIII-2 have been checked on a PC only.
 - In SOULCALIBUR V the game leaves pictures out when drawing is late, so it looks less smooth while the fight keeps its speed.
 - In FINAL FANTASY XIII-2, the health and battle bars sometimes appear white. The cause is not known yet.
